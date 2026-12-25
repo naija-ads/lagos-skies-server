@@ -4,4 +4,4 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "lagos-skies-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "b7f5de88-c3ba-410e-9965-c1bf485f09a7"
