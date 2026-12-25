@@ -109,16 +109,15 @@ func main() {
 	mm := matchmaker.NewManager(arena, store, tracker, maxRooms, maxPlayers)
 	defer mm.StopAll()
 	wsSrv := netws.NewServer(mm, authHandler, tracker, allowedOrigins)
+	defer wsSrv.Close()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "lagos-skies-server"})
 	})
-	mux.HandleFunc("/api/v1/rooms", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"rooms": mm.ListPublicRooms()})
-	})
+	mux.HandleFunc("/api/v1/rooms", wsSrv.HandleRooms)
+	mux.HandleFunc("/ws/lobby", wsSrv.ServeLobbyWS)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if adminToken != "" && r.Header.Get("Authorization") != "Bearer "+adminToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

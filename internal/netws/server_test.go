@@ -1,7 +1,9 @@
 package netws
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,6 +38,7 @@ func TestServeWSRequiresGoogleAuth(t *testing.T) {
 	mm := matchmaker.NewManager(arena, store, tracker, 10, 40)
 	defer mm.StopAll()
 	wsSrv := NewServer(mm, authHandler, tracker, []string{"*"})
+	defer wsSrv.Close()
 
 	ts := httptest.NewServer(http.HandlerFunc(wsSrv.ServeWS))
 	defer ts.Close()
@@ -141,4 +144,110 @@ func TestServeWSRequiresGoogleAuth(t *testing.T) {
 			t.Fatalf("expected OpSRoomJoined(%d), got %v", protocol.OpSRoomJoined, msg)
 		}
 	})
+}
+
+func TestCreateRoomHTTPAndLobbyWSSpectateFlow(t *testing.T) {
+	store := d1.NewMemoryStore()
+	authHandler := &auth.Handler{Store: store}
+	arena := sim.NewLagosArena()
+	tracker := metrics.NewTracker(1800)
+	defer tracker.Stop()
+	mm := matchmaker.NewManager(arena, store, tracker, 10, 40)
+	defer mm.StopAll()
+	wsSrv := NewServer(mm, authHandler, tracker, []string{"*"})
+	defer wsSrv.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/rooms", wsSrv.HandleRooms)
+	mux.HandleFunc("/ws/lobby", wsSrv.ServeLobbyWS)
+	mux.HandleFunc("/ws", wsSrv.ServeWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	tok, tokHash, err := auth.NewSessionToken()
+	if err != nil {
+		t.Fatalf("token gen failed: %v", err)
+	}
+	if _, err := store.SignInGoogle(context.Background(), "sub-lobby-1", "host@lagos.dev", "EkoHost", 10, []string{"smg"}, tokHash, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("seed user failed: %v", err)
+	}
+
+	// 1. Connect to /ws/lobby and verify immediate empty snapshot
+	lobbyURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/lobby"
+	lobbyConn, _, err := websocket.DefaultDialer.Dial(lobbyURL, nil)
+	if err != nil {
+		t.Fatalf("lobby dial failed: %v", err)
+	}
+	defer lobbyConn.Close()
+	_ = lobbyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, initialRaw, err := lobbyConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("lobby initial read failed: %v", err)
+	}
+	var initialMsg struct {
+		Type  string `json:"type"`
+		Rooms []any  `json:"rooms"`
+	}
+	if err := json.Unmarshal(initialRaw, &initialMsg); err != nil || initialMsg.Type != "rooms" || len(initialMsg.Rooms) != 0 {
+		t.Fatalf("unexpected initial lobby msg: %s", string(initialRaw))
+	}
+
+	// 2. Create room via POST /api/v1/rooms without joining yet
+	reqBody := bytes.NewBufferString(`{"name":"Lekki Royale","mode":"tdm","time_min":5,"kill_limit":25,"max_players":4,"is_private":false}`)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/rooms", reqBody)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/rooms failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d", resp.StatusCode)
+	}
+	var created struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil || len(created.Code) < 3 {
+		t.Fatalf("bad create response: %+v err=%v", created, err)
+	}
+
+	// 3. /ws/lobby automatically pushes the new room with 0 players
+	_ = lobbyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, pushRaw, err := lobbyConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("lobby push read failed: %v", err)
+	}
+	if !strings.Contains(string(pushRaw), created.Code) || !strings.Contains(string(pushRaw), "Lekki Royale") {
+		t.Fatalf("lobby push missing created room %s: %s", created.Code, string(pushRaw))
+	}
+
+	// 4. Join as spectator via JoinActionSpectateCode
+	gameURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	specConn, _, err := websocket.DefaultDialer.Dial(gameURL, nil)
+	if err != nil {
+		t.Fatalf("game ws dial failed: %v", err)
+	}
+	defer specConn.Close()
+	if err := specConn.WriteMessage(websocket.BinaryMessage, buildJoinFrame(protocol.JoinActionSpectateCode, protocol.ModeFFA, created.Code, "", "Ignored", tok)); err != nil {
+		t.Fatalf("write spectate frame failed: %v", err)
+	}
+	_ = specConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, joinedMsg, err := specConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read OpSRoomJoined failed: %v", err)
+	}
+	if len(joinedMsg) < 3 || joinedMsg[0] != protocol.OpSRoomJoined || joinedMsg[1] != protocol.SlotSpectator || joinedMsg[2] != protocol.TeamSpectator {
+		t.Fatalf("expected spectator OpSRoomJoined (255/254), got %v", joinedMsg)
+	}
+
+	// 5. /ws/lobby pushes updated spectators=1 automatically
+	_ = lobbyConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, pushSpecRaw, err := lobbyConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("lobby spectator update read failed: %v", err)
+	}
+	if !strings.Contains(string(pushSpecRaw), `"spectators":1`) {
+		t.Fatalf("expected spectators:1 in lobby push, got %s", string(pushSpecRaw))
+	}
 }

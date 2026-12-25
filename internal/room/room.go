@@ -20,8 +20,10 @@ import (
 //   - Low-overhead 2Hz timer handles countdown, 1Hz clock sync, crate respawns, and empty reap.
 
 const (
-	CountdownSec = float32(3.0)
-	HousekeepMS  = 500
+	CountdownSec   = float32(3.0)
+	HousekeepMS    = 500
+	EmptyReapTTL   = 5 * time.Second
+	UnjoinedTTL    = 3 * time.Minute
 )
 
 type Config struct {
@@ -40,24 +42,28 @@ type Info struct {
 	Mode       string `json:"mode"`
 	Players    int    `json:"players"`
 	MaxPlayers int    `json:"max_players"`
+	Spectators int    `json:"spectators"`
 	TimeMin    int    `json:"time_min"`
 	KillLimit  int    `json:"kill_limit"`
 	Phase      string `json:"phase"`
+	IsPrivate  bool   `json:"is_private,omitempty"`
 }
 
 type Client struct {
-	Slot       uint8
-	SendFn     func(data []byte) bool
-	rttMs      atomic.Int64
-	overcharge bool
-	weaponMask uint8
-	defaultWpn uint8
+	Slot        uint8
+	IsSpectator bool
+	SendFn      func(data []byte) bool
+	rttMs       atomic.Int64
+	overcharge  bool
+	weaponMask  uint8
+	defaultWpn  uint8
 }
 
 type cmdKind uint8
 
 const (
 	cmdJoin cmdKind = iota
+	cmdSpectate
 	cmdLeave
 	cmdPacket
 )
@@ -72,27 +78,30 @@ type roomCmd struct {
 }
 
 type Room struct {
-	Cfg     Config
-	Arena   *sim.Arena
-	Store   d1.Store
-	Tracker *metrics.Tracker
-	OnEmpty func(code string)
+	Cfg           Config
+	Arena         *sim.Arena
+	Store         d1.Store
+	Tracker       *metrics.Tracker
+	OnEmpty       func(code string)
+	OnInfoChanged func()
 
 	cmds     chan roomCmd
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	players      [8]sim.Player
-	clients      [8]*Client
-	crates       [sim.MaxCrates]sim.Crate
-	housekeepSeq uint32
-	phase        uint8
-	timeLeft     float32
-	countdown    float32
-	teamAScore   uint8
-	teamBScore   uint8
-	emptySince   time.Time
-	matchStarted bool
+	players       [8]sim.Player
+	clients       [8]*Client
+	spectators    map[*Client]struct{}
+	crates        [sim.MaxCrates]sim.Crate
+	housekeepSeq  uint32
+	phase         uint8
+	timeLeft      float32
+	countdown     float32
+	teamAScore    uint8
+	teamBScore    uint8
+	emptySince    time.Time
+	everHadClient bool
+	matchStarted  bool
 
 	relayBuf []byte
 
@@ -100,7 +109,7 @@ type Room struct {
 	info   Info
 }
 
-func New(cfg Config, arena *sim.Arena, store d1.Store, tracker *metrics.Tracker, onEmpty func(code string)) *Room {
+func New(cfg Config, arena *sim.Arena, store d1.Store, tracker *metrics.Tracker, onEmpty func(code string), onInfoChanged ...func()) *Room {
 	if cfg.TimeMin == 0 || cfg.TimeMin > 15 {
 		cfg.TimeMin = 3
 	}
@@ -114,22 +123,33 @@ func New(cfg Config, arena *sim.Arena, store d1.Store, tracker *metrics.Tracker,
 			cfg.Name = "Lagos Arena " + cfg.Code
 		}
 	}
+	var changeCb func()
+	if len(onInfoChanged) > 0 {
+		changeCb = onInfoChanged[0]
+	}
 	r := &Room{
-		Cfg:      cfg,
-		Arena:    arena,
-		Store:    store,
-		Tracker:  tracker,
-		OnEmpty:  onEmpty,
-		cmds:     make(chan roomCmd, 256),
-		stopCh:   make(chan struct{}),
-		phase:    protocol.PhaseWaiting,
-		timeLeft: float32(cfg.TimeMin) * 60.0,
-		relayBuf: make([]byte, 0, 256),
+		Cfg:           cfg,
+		Arena:         arena,
+		Store:         store,
+		Tracker:       tracker,
+		OnEmpty:       onEmpty,
+		OnInfoChanged: changeCb,
+		cmds:          make(chan roomCmd, 256),
+		stopCh:        make(chan struct{}),
+		spectators:    make(map[*Client]struct{}),
+		phase:         protocol.PhaseWaiting,
+		timeLeft:      float32(cfg.TimeMin) * 60.0,
+		emptySince:    time.Now(),
+		relayBuf:      make([]byte, 0, 256),
 	}
 	for i := range r.crates {
 		r.crates[i] = sim.Crate{HP: sim.CrateMaxHP}
 	}
+	// Populate initial info snapshot without firing OnInfoChanged before the room
+	// is registered in the matchmaker (matchmaker notifies after unlock).
+	r.OnInfoChanged = nil
 	r.publishInfo()
+	r.OnInfoChanged = changeCb
 	go r.run()
 	return r
 }
@@ -151,6 +171,21 @@ func (r *Room) TryJoin(c *Client, name, userID string) uint8 {
 	reply := make(chan uint8, 1)
 	select {
 	case r.cmds <- roomCmd{kind: cmdJoin, client: c, name: name, userID: userID, replyErrCh: reply}:
+		select {
+		case errCode := <-reply:
+			return errCode
+		case <-time.After(2 * time.Second):
+			return protocol.ErrCodeServerBusy
+		}
+	default:
+		return protocol.ErrCodeServerBusy
+	}
+}
+
+func (r *Room) TrySpectate(c *Client, name, userID string) uint8 {
+	reply := make(chan uint8, 1)
+	select {
+	case r.cmds <- roomCmd{kind: cmdSpectate, client: c, name: name, userID: userID, replyErrCh: reply}:
 		select {
 		case errCode := <-reply:
 			return errCode
@@ -233,17 +268,24 @@ func (r *Room) publishInfo() {
 		phaseStr = "match_over"
 	}
 	r.muInfo.Lock()
-	r.info = Info{
+	nextInfo := Info{
 		Code:       r.Cfg.Code,
 		Name:       r.Cfg.Name,
 		Mode:       modeStr,
 		Players:    r.activeCount(),
 		MaxPlayers: int(r.Cfg.MaxPlayers),
+		Spectators: len(r.spectators),
 		TimeMin:    int(r.Cfg.TimeMin),
 		KillLimit:  int(r.Cfg.KillLimit),
 		Phase:      phaseStr,
+		IsPrivate:  r.Cfg.IsPrivate,
 	}
+	changed := r.info != nextInfo
+	r.info = nextInfo
 	r.muInfo.Unlock()
+	if changed && r.OnInfoChanged != nil && !r.Cfg.IsPrivate {
+		r.OnInfoChanged()
+	}
 }
 
 func (r *Room) handleCmd(cmd roomCmd) {
@@ -261,6 +303,7 @@ func (r *Room) handleCmd(cmd roomCmd) {
 			return
 		}
 		r.emptySince = time.Time{}
+		r.everHadClient = true
 		team := protocol.TeamA
 		if r.Cfg.Mode == protocol.ModeTDM {
 			ta, tb := r.teamCounts()
@@ -296,6 +339,7 @@ func (r *Room) handleCmd(cmd roomCmd) {
 			MaxAmmo:    spec.MagSize,
 		}
 		cmd.client.Slot = uint8(slot)
+		cmd.client.IsSpectator = false
 		r.clients[slot] = cmd.client
 
 		r.sendRoomJoined(cmd.client)
@@ -303,6 +347,20 @@ func (r *Room) handleCmd(cmd roomCmd) {
 		r.broadcastExcept(uint8(slot), r.relayBuf)
 
 		r.evaluatePhaseTransition()
+		r.publishInfo()
+		cmd.replyErrCh <- 0
+
+	case cmdSpectate:
+		if len(r.spectators) >= protocol.MaxSpectatorsPerRoom {
+			cmd.replyErrCh <- protocol.ErrCodeSpectatorsFull
+			return
+		}
+		r.emptySince = time.Time{}
+		r.everHadClient = true
+		cmd.client.Slot = protocol.SlotSpectator
+		cmd.client.IsSpectator = true
+		r.spectators[cmd.client] = struct{}{}
+		r.sendRoomJoined(cmd.client)
 		r.publishInfo()
 		cmd.replyErrCh <- 0
 
@@ -315,6 +373,20 @@ func (r *Room) handleCmd(cmd roomCmd) {
 }
 
 func (r *Room) removeClient(c *Client) {
+	if c == nil {
+		return
+	}
+	if c.IsSpectator {
+		if _, ok := r.spectators[c]; !ok {
+			return
+		}
+		delete(r.spectators, c)
+		if r.activeCount() == 0 && len(r.spectators) == 0 {
+			r.emptySince = time.Now()
+		}
+		r.publishInfo()
+		return
+	}
 	slot := int(c.Slot)
 	if slot < 0 || slot >= 8 || r.clients[slot] != c {
 		return
@@ -325,9 +397,13 @@ func (r *Room) removeClient(c *Client) {
 	r.broadcastAll(r.relayBuf)
 
 	if r.activeCount() == 0 {
-		r.emptySince = time.Now()
+		if len(r.spectators) == 0 {
+			r.emptySince = time.Now()
+		}
 		r.phase = protocol.PhaseWaiting
 		r.matchStarted = false
+		r.relayBuf = protocol.AppendPhaseChange(r.relayBuf, r.phase, 0)
+		r.broadcastAll(r.relayBuf)
 	} else {
 		r.evaluatePhaseTransition()
 	}
@@ -394,8 +470,20 @@ func (r *Room) startMatch() {
 }
 
 func (r *Room) handlePacket(c *Client, b []byte) {
+	if c == nil || len(b) == 0 {
+		return
+	}
+	// Spectators are read-only observers: answer pings, ignore all gameplay/combat frames.
+	if c.IsSpectator {
+		if b[0] == protocol.OpCPing && len(b) == 5 {
+			cmsec := binary.LittleEndian.Uint32(b[1:5])
+			r.relayBuf = protocol.AppendPong(r.relayBuf, cmsec, 0)
+			r.sendTo(c, r.relayBuf)
+		}
+		return
+	}
 	slot := int(c.Slot)
-	if slot < 0 || slot >= 8 || r.clients[slot] != c || len(b) == 0 {
+	if slot < 0 || slot >= 8 || r.clients[slot] != c {
 		return
 	}
 	p := &r.players[slot]
@@ -561,11 +649,17 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 func (r *Room) housekeep(dt float32) {
 	r.housekeepSeq++
 	if r.activeCount() == 0 {
-		if !r.emptySince.IsZero() && time.Since(r.emptySince) > 5*time.Second {
-			if r.OnEmpty != nil {
-				r.OnEmpty(r.Cfg.Code)
+		if len(r.spectators) == 0 && !r.emptySince.IsZero() {
+			ttl := EmptyReapTTL
+			if !r.everHadClient {
+				ttl = UnjoinedTTL
 			}
-			r.Stop()
+			if time.Since(r.emptySince) > ttl {
+				if r.OnEmpty != nil {
+					r.OnEmpty(r.Cfg.Code)
+				}
+				r.Stop()
+			}
 		}
 		return
 	}
@@ -702,8 +796,13 @@ func (r *Room) sendRoomJoined(c *Client) {
 	if r.Cfg.IsPrivate {
 		priv = 1
 	}
+	mySlot := c.Slot
+	myTeam := protocol.TeamSpectator
+	if !c.IsSpectator && int(c.Slot) < len(r.players) {
+		myTeam = r.players[c.Slot].Team
+	}
 	buf := make([]byte, 0, 256)
-	buf = append(buf, protocol.OpSRoomJoined, c.Slot, r.players[c.Slot].Team, r.Cfg.Mode, r.phase)
+	buf = append(buf, protocol.OpSRoomJoined, mySlot, myTeam, r.Cfg.Mode, r.phase)
 	buf = binary.LittleEndian.AppendUint16(buf, timeTenths)
 	buf = append(buf, r.Cfg.KillLimit, r.Cfg.MaxPlayers, priv, r.teamAScore, r.teamBScore, crateMask)
 	buf = protocol.AppendString(buf, r.Cfg.Code, protocol.MaxCodeLen)
@@ -751,6 +850,11 @@ func (r *Room) broadcastAll(data []byte) {
 			r.Tracker.AddOut(len(cp))
 		}
 	}
+	for sc := range r.spectators {
+		if sc != nil && sc.SendFn != nil && sc.SendFn(cp) && r.Tracker != nil {
+			r.Tracker.AddOut(len(cp))
+		}
+	}
 }
 
 func (r *Room) broadcastExcept(excludeSlot uint8, data []byte) {
@@ -759,6 +863,11 @@ func (r *Room) broadcastExcept(excludeSlot uint8, data []byte) {
 	for i := range r.clients {
 		c := r.clients[i]
 		if uint8(i) != excludeSlot && c != nil && c.SendFn != nil && c.SendFn(cp) && r.Tracker != nil {
+			r.Tracker.AddOut(len(cp))
+		}
+	}
+	for sc := range r.spectators {
+		if sc != nil && sc.SendFn != nil && sc.SendFn(cp) && r.Tracker != nil {
 			r.Tracker.AddOut(len(cp))
 		}
 	}

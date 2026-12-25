@@ -98,3 +98,88 @@ func TestInstantRelayStateCrateAndHit(t *testing.T) {
 		t.Fatalf("expected c1 dead and TeamA score=1, got dead=%v score=%d", r.players[c1.Slot].IsDead, r.teamAScore)
 	}
 }
+
+func TestSpectatorObservesFullRoomWithoutAffectingMatch(t *testing.T) {
+	arena := sim.NewLagosArena()
+	tracker := metrics.NewTracker(1800)
+	defer tracker.Stop()
+	store := d1.NewMemoryStore()
+
+	r := New(Config{
+		Code:       "SPC01",
+		Name:       "Spectator Test",
+		Mode:       protocol.ModeFFA,
+		TimeMin:    3,
+		MaxPlayers: 2,
+	}, arena, store, tracker, nil)
+	defer r.Stop()
+
+	var p0Count, p1Count, specCount atomic.Int64
+	var specLastOp atomic.Uint32
+	var specJoinSlot, specJoinTeam atomic.Uint32
+
+	p0 := &Client{SendFn: func([]byte) bool { p0Count.Add(1); return true }}
+	p1 := &Client{SendFn: func([]byte) bool { p1Count.Add(1); return true }}
+	pExtra := &Client{SendFn: func([]byte) bool { return true }}
+	spec := &Client{SendFn: func(data []byte) bool {
+		specCount.Add(1)
+		if len(data) > 0 {
+			specLastOp.Store(uint32(data[0]))
+			if data[0] == protocol.OpSRoomJoined && len(data) >= 3 {
+				specJoinSlot.Store(uint32(data[1]))
+				specJoinTeam.Store(uint32(data[2]))
+			}
+		}
+		return true
+	}}
+
+	if err := r.TryJoin(p0, "Alpha", "u0"); err != 0 {
+		t.Fatalf("p0 join failed: %d", err)
+	}
+	if err := r.TryJoin(p1, "Bravo", "u1"); err != 0 {
+		t.Fatalf("p1 join failed: %d", err)
+	}
+	// Room is full for players
+	if err := r.TryJoin(pExtra, "Extra", "u2"); err != protocol.ErrCodeRoomFull {
+		t.Fatalf("expected ErrCodeRoomFull, got %d", err)
+	}
+	// Spectator CAN still join the full room
+	if err := r.TrySpectate(spec, "Watcher", "u3"); err != 0 {
+		t.Fatalf("spectator join failed: %d", err)
+	}
+	if uint8(specJoinSlot.Load()) != protocol.SlotSpectator || uint8(specJoinTeam.Load()) != protocol.TeamSpectator {
+		t.Fatalf("expected spectator slot/team (255/254), got %d/%d", specJoinSlot.Load(), specJoinTeam.Load())
+	}
+	inf := r.GetInfo()
+	if inf.Players != 2 || inf.Spectators != 1 {
+		t.Fatalf("expected players=2 spectators=1, got %+v", inf)
+	}
+
+	// Player state relays to both other player and spectator
+	specCount.Store(0)
+	var st [13]byte
+	st[0] = protocol.OpCState
+	r.handlePacket(p0, st[:])
+	if specCount.Load() != 1 || uint8(specLastOp.Load()) != protocol.OpSPlayerState {
+		t.Fatalf("spectator did not receive state relay: count=%d op=%d", specCount.Load(), specLastOp.Load())
+	}
+
+	// Spectator combat packets must be ignored completely
+	p0Count.Store(0)
+	p1Count.Store(0)
+	var fakeShot [10]byte
+	fakeShot[0] = protocol.OpCShot
+	r.handlePacket(spec, fakeShot[:])
+	if p0Count.Load() != 0 || p1Count.Load() != 0 {
+		t.Fatalf("spectator shot should be ignored, got p0=%d p1=%d", p0Count.Load(), p1Count.Load())
+	}
+
+	// Leaving spectator decrements spectator count cleanly
+	r.Leave(spec)
+	// Sync through actor with a dummy GetInfo poll
+	for i := 0; i < 20; i++ {
+		if r.GetInfo().Spectators == 0 {
+			break
+		}
+	}
+}

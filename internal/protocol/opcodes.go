@@ -39,9 +39,15 @@ const (
 
 // Join actions
 const (
-	JoinActionQuickPlay uint8 = 0
-	JoinActionCreate    uint8 = 1
-	JoinActionJoinCode  uint8 = 2
+	JoinActionQuickPlay    uint8 = 0
+	JoinActionCreate       uint8 = 1
+	JoinActionJoinCode     uint8 = 2
+	JoinActionSpectateCode uint8 = 3
+)
+
+// Special slots & teams
+const (
+	SlotSpectator uint8 = 255
 )
 
 // Game modes
@@ -60,10 +66,11 @@ const (
 
 // Teams
 const (
-	TeamA   uint8 = 0
-	TeamB   uint8 = 1
-	TeamFFA uint8 = 255
-	TeamDrw uint8 = 2
+	TeamA         uint8 = 0
+	TeamB         uint8 = 1
+	TeamDrw       uint8 = 2
+	TeamSpectator uint8 = 254
+	TeamFFA       uint8 = 255
 )
 
 // State byte (inside OpCState / OpSPlayerState)
@@ -90,21 +97,23 @@ const (
 
 // Error codes
 const (
-	ErrCodeBadPacket  uint8 = 1
-	ErrCodeRoomFull   uint8 = 2
-	ErrCodeNotFound   uint8 = 3
-	ErrCodeServerBusy uint8 = 4
-	ErrCodeRateLimit    uint8 = 5
+	ErrCodeBadPacket        uint8 = 1
+	ErrCodeRoomFull         uint8 = 2
+	ErrCodeNotFound         uint8 = 3
+	ErrCodeServerBusy       uint8 = 4
+	ErrCodeRateLimit        uint8 = 5
 	ErrCodeDraining         uint8 = 6
 	ErrCodeAuthRequired     uint8 = 7
 	ErrCodeUsernameRequired uint8 = 8
+	ErrCodeSpectatorsFull   uint8 = 9
 )
 
 const (
-	MaxPlayersPerRoom = 8
-	MaxFrameBytes     = 512
-	MaxNameLen        = 16
-	MaxRoomNameLen    = 24
-	MaxCodeLen        = 8
-	MaxTokenLen       = 128
+	MaxPlayersPerRoom    = 8
+	MaxSpectatorsPerRoom = 16
+	MaxFrameBytes        = 512
+	MaxNameLen           = 16
+	MaxRoomNameLen       = 24
+	MaxCodeLen           = 8
+	MaxTokenLen          = 128
 )

@@ -23,6 +23,9 @@ type Manager struct {
 	tracker    *metrics.Tracker
 	maxRooms   int
 	maxPlayers int
+
+	muCb           sync.RWMutex
+	onRoomsChanged func()
 }
 
 func NewManager(arena *sim.Arena, store d1.Store, tracker *metrics.Tracker, maxRooms, maxPlayers int) *Manager {
@@ -39,6 +42,21 @@ func NewManager(arena *sim.Arena, store d1.Store, tracker *metrics.Tracker, maxR
 		tracker:    tracker,
 		maxRooms:   maxRooms,
 		maxPlayers: maxPlayers,
+	}
+}
+
+func (m *Manager) SetOnRoomsChanged(fn func()) {
+	m.muCb.Lock()
+	m.onRoomsChanged = fn
+	m.muCb.Unlock()
+}
+
+func (m *Manager) notifyRoomsChanged() {
+	m.muCb.RLock()
+	fn := m.onRoomsChanged
+	m.muCb.RUnlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -96,27 +114,55 @@ func (m *Manager) ListPublicRooms() []room.Info {
 		if r.Cfg.IsPrivate {
 			continue
 		}
-		inf := r.GetInfo()
-		if inf.Players >= inf.MaxPlayers {
-			continue
-		}
-		out = append(out, inf)
+		out = append(out, r.GetInfo())
 	}
 	m.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Players > out[j].Players
+		if out[i].Players != out[j].Players {
+			return out[i].Players > out[j].Players
+		}
+		if out[i].Spectators != out[j].Spectators {
+			return out[i].Spectators > out[j].Spectators
+		}
+		return out[i].Code < out[j].Code
 	})
 	return out
 }
 
+func (m *Manager) CreateRoomOnly(cfg room.Config) (room.Info, uint8) {
+	cfg.Name = strings.TrimSpace(cfg.Name)
+	if len(cfg.Name) > protocol.MaxRoomNameLen {
+		cfg.Name = cfg.Name[:protocol.MaxRoomNameLen]
+	}
+	m.mu.Lock()
+	if len(m.rooms) >= m.maxRooms {
+		m.mu.Unlock()
+		return room.Info{}, protocol.ErrCodeServerBusy
+	}
+	cfg.Code = m.generateCodeLocked()
+	r := room.New(cfg, m.arena, m.store, m.tracker, m.DeleteRoom, m.notifyRoomsChanged)
+	m.rooms[cfg.Code] = r
+	m.mu.Unlock()
+	m.updateCounts()
+	if !cfg.IsPrivate {
+		m.notifyRoomsChanged()
+	}
+	return r.GetInfo(), 0
+}
+
 func (m *Manager) DeleteRoom(code string) {
+	var removedPublic bool
 	m.mu.Lock()
 	if r, ok := m.rooms[code]; ok {
+		removedPublic = !r.Cfg.IsPrivate
 		delete(m.rooms, code)
 		r.Stop()
 	}
 	m.mu.Unlock()
 	m.updateCounts()
+	if removedPublic {
+		m.notifyRoomsChanged()
+	}
 }
 
 func (m *Manager) Join(msg protocol.JoinRoomMsg, c *room.Client, playerName, userID string) (*room.Room, uint8) {
@@ -146,6 +192,19 @@ func (m *Manager) Join(msg protocol.JoinRoomMsg, c *room.Client, playerName, use
 			return nil, errCode
 		}
 		m.updateCounts()
+		return r, 0
+
+	case protocol.JoinActionSpectateCode:
+		code := strings.ToUpper(strings.TrimSpace(msg.Code))
+		m.mu.RLock()
+		r, ok := m.rooms[code]
+		m.mu.RUnlock()
+		if !ok {
+			return nil, protocol.ErrCodeNotFound
+		}
+		if errCode := r.TrySpectate(c, cleanName, userID); errCode != 0 {
+			return nil, errCode
+		}
 		return r, 0
 
 	case protocol.JoinActionCreate:
@@ -205,7 +264,7 @@ func (m *Manager) createAndJoin(cfg room.Config, c *room.Client, name, userID st
 		return nil, protocol.ErrCodeServerBusy
 	}
 	cfg.Code = m.generateCodeLocked()
-	r := room.New(cfg, m.arena, m.store, m.tracker, m.DeleteRoom)
+	r := room.New(cfg, m.arena, m.store, m.tracker, m.DeleteRoom, m.notifyRoomsChanged)
 	m.rooms[cfg.Code] = r
 	m.mu.Unlock()
 
@@ -214,5 +273,8 @@ func (m *Manager) createAndJoin(cfg room.Config, c *room.Client, name, userID st
 		return nil, errCode
 	}
 	m.updateCounts()
+	if !cfg.IsPrivate {
+		m.notifyRoomsChanged()
+	}
 	return r, 0
 }
