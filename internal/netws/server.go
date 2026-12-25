@@ -18,11 +18,23 @@ import (
 )
 
 const (
-	MaxConnsPerIP  = 6
-	MaxPktsPerSec  = 40
-	ReadTimeout    = 75 * time.Second
-	WriteTimeout   = 5 * time.Second
+	MaxConnsPerIP = 6
+	MaxPktsPerSec = 75
+	ReadTimeout   = 75 * time.Second
+	WriteTimeout  = 5 * time.Second
 )
+
+func isCriticalServerPacket(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	switch data[0] {
+	case protocol.OpSPlayerState, protocol.OpSClock:
+		return false
+	default:
+		return true
+	}
+}
 
 type Server struct {
 	MM             *matchmaker.Manager
@@ -103,27 +115,42 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	conn.SetReadLimit(protocol.MaxFrameBytes)
 
-	sendCh := make(chan []byte, 48)
+	sendCh := make(chan []byte, 96)
 	doneCh := make(chan struct{})
 	var closeOnce sync.Once
 	closeDone := func() { closeOnce.Do(func() { close(doneCh) }) }
 	defer closeDone()
 
+	// Takes an already-immutable payload slice (copied once by broadcast/caller) to avoid
+	// N redundant heap allocations per broadcast in full 8-player rooms.
 	sendFn := func(data []byte) bool {
-		cp := make([]byte, len(data))
-		copy(cp, data)
 		select {
-		case sendCh <- cp:
+		case sendCh <- data:
 			return true
 		case <-doneCh:
 			return false
 		default:
-			// Slow client backpressure: drop non-critical packet instead of blocking room actor
-			return false
+			// Under congestion, drop stale state/clock packets first so critical combat
+			// events (hits, deaths, respawns, shots, crates) are never lost.
+			if !isCriticalServerPacket(data) {
+				return false
+			}
+			select {
+			case <-sendCh:
+			default:
+			}
+			select {
+			case sendCh <- data:
+				return true
+			case <-doneCh:
+				return false
+			default:
+				return false
+			}
 		}
 	}
 
-	// Write pump (serialized writes)
+	// Write pump (serialized writes; drains burst packets with one deadline syscall)
 	go func() {
 		pingTicker := time.NewTicker(25 * time.Second)
 		defer pingTicker.Stop()
@@ -137,6 +164,19 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 					closeDone()
 					_ = conn.Close()
 					return
+				}
+				// Drain immediately ready frames in the same burst (zero extra timer overhead)
+				for drained := 0; drained < 15; drained++ {
+					select {
+					case nextMsg := <-sendCh:
+						if err := conn.WriteMessage(websocket.BinaryMessage, nextMsg); err != nil {
+							closeDone()
+							_ = conn.Close()
+							return
+						}
+					default:
+						drained = 15
+					}
 				}
 			case <-pingTicker.C:
 				_ = conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
@@ -160,9 +200,11 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	// Token-bucket rate limit
 	tokens := float64(MaxPktsPerSec)
 	lastRefill := time.Now()
-	var errBuf []byte
+	sendErr := func(code uint8, msg string) {
+		out := protocol.AppendError(make([]byte, 0, 64), code, msg)
+		sendFn(out)
+	}
 
-	var pongBuf [16]byte
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(ReadTimeout))
 		msgType, data, err := conn.ReadMessage()
@@ -179,7 +221,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		// Answer Ping IMMEDIATELY on the WS goroutine (zero room-queue latency!)
 		if data[0] == protocol.OpCPing && len(data) == 5 {
 			cmsec := binary.LittleEndian.Uint32(data[1:5])
-			out := protocol.AppendPong(pongBuf[:0], cmsec, 0)
+			out := protocol.AppendPong(make([]byte, 0, 7), cmsec, 0)
 			if sendFn(out) && s.Tracker != nil {
 				s.Tracker.AddOut(len(out))
 			}
@@ -199,30 +241,25 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 		if activeRoom == nil {
 			if data[0] != protocol.OpCJoinRoom {
-				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeBadPacket, "Send JOIN_ROOM first")
-				sendFn(errBuf)
+				sendErr(protocol.ErrCodeBadPacket, "Send JOIN_ROOM first")
 				continue
 			}
 			msg, ok := protocol.DecodeJoinRoom(data)
 			if !ok {
-				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeBadPacket, "Invalid join request")
-				sendFn(errBuf)
+				sendErr(protocol.ErrCodeBadPacket, "Invalid join request")
 				return
 			}
 			if msg.Token == "" || s.Auth == nil {
-				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeAuthRequired, "Sign in with Google to create or join an online room")
-				sendFn(errBuf)
+				sendErr(protocol.ErrCodeAuthRequired, "Sign in with Google to create or join an online room")
 				continue
 			}
 			u, aErr := s.Auth.AuthenticateToken(r.Context(), msg.Token)
 			if aErr != nil || u.ID == "" {
-				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeAuthRequired, "Sign in with Google to create or join an online room")
-				sendFn(errBuf)
+				sendErr(protocol.ErrCodeAuthRequired, "Sign in with Google to create or join an online room")
 				continue
 			}
 			if auth.NeedsCustomUsername(u.Username) {
-				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeUsernameRequired, "Set a unique custom callsign before playing online")
-				sendFn(errBuf)
+				sendErr(protocol.ErrCodeUsernameRequired, "Set a unique custom callsign before playing online")
 				continue
 			}
 			userID := u.ID
@@ -238,8 +275,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 				case protocol.ErrCodeServerBusy:
 					reason = "Server is busy, try again"
 				}
-				errBuf = protocol.AppendError(errBuf, errCode, reason)
-				sendFn(errBuf)
+				sendErr(errCode, reason)
 				continue
 			}
 			activeRoom = rm

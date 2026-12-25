@@ -731,25 +731,35 @@ func (r *Room) sendRoomJoined(c *Client) {
 }
 
 func (r *Room) sendTo(c *Client, data []byte) {
-	if c != nil && c.SendFn != nil && c.SendFn(data) {
-		if r.Tracker != nil {
-			r.Tracker.AddOut(len(data))
-		}
+	if c == nil || c.SendFn == nil {
+		return
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	if c.SendFn(cp) && r.Tracker != nil {
+		r.Tracker.AddOut(len(cp))
 	}
 }
 
 func (r *Room) broadcastAll(data []byte) {
+	// Copy ONCE into an immutable slice shared read-only across all recipients (zero per-client copies)
+	cp := make([]byte, len(data))
+	copy(cp, data)
 	for i := range r.clients {
-		if r.clients[i] != nil {
-			r.sendTo(r.clients[i], data)
+		c := r.clients[i]
+		if c != nil && c.SendFn != nil && c.SendFn(cp) && r.Tracker != nil {
+			r.Tracker.AddOut(len(cp))
 		}
 	}
 }
 
 func (r *Room) broadcastExcept(excludeSlot uint8, data []byte) {
+	cp := make([]byte, len(data))
+	copy(cp, data)
 	for i := range r.clients {
-		if uint8(i) != excludeSlot && r.clients[i] != nil {
-			r.sendTo(r.clients[i], data)
+		c := r.clients[i]
+		if uint8(i) != excludeSlot && c != nil && c.SendFn != nil && c.SendFn(cp) && r.Tracker != nil {
+			r.Tracker.AddOut(len(cp))
 		}
 	}
 }
