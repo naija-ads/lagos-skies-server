@@ -71,77 +71,50 @@ func QuantizeKB(v float32) int8 {
 	return int8(q)
 }
 
-// InputMsg represents decoded C_INPUT (8 bytes).
-type InputMsg struct {
-	Seq       uint16
-	MoveX     float32 // -1..1
-	Jet       float32 // 0..1
-	AimRad    float32
-	Fire      bool
-	Reload    bool
-	AdPaused  bool
-	WeaponIdx uint8
+// StateMsg represents a decoded 13-byte OpCState frame.
+type StateMsg struct {
+	X, Y   float32
+	VX, VY float32
+	Aim    float32
+	HP     uint8
+	State  uint8
+	RawX   uint16
+	RawY   uint16
+	RawVX  int16
+	RawVY  int16
+	RawAim int16
 }
 
-func DecodeInput(b []byte) (InputMsg, bool) {
-	if len(b) != 8 || b[0] != OpCInput {
-		return InputMsg{}, false
+func DecodeState(b []byte) (StateMsg, bool) {
+	if len(b) != 13 || b[0] != OpCState {
+		return StateMsg{}, false
 	}
-	flags := b[7]
-	mx := float32(int8(b[3])) / 127.0
-	if mx < -1 {
-		mx = -1
-	} else if mx > 1 {
-		mx = 1
-	}
-	wIdx := (flags & InputWpnMask) >> InputWpnShift
-	if wIdx > 5 {
-		wIdx = 0
-	}
-	return InputMsg{
-		Seq:       binary.LittleEndian.Uint16(b[1:3]),
-		MoveX:     mx,
-		Jet:       float32(b[4]) / 255.0,
-		AimRad:    DequantizeAim(int16(binary.LittleEndian.Uint16(b[5:7]))),
-		Fire:      (flags & InputFire) != 0,
-		Reload:    (flags & InputReload) != 0,
-		AdPaused:  (flags & InputAdPaused) != 0,
-		WeaponIdx: wIdx,
+	rx := binary.LittleEndian.Uint16(b[1:3])
+	ry := binary.LittleEndian.Uint16(b[3:5])
+	rvx := int16(binary.LittleEndian.Uint16(b[5:7]))
+	rvy := int16(binary.LittleEndian.Uint16(b[7:9]))
+	raim := int16(binary.LittleEndian.Uint16(b[9:11]))
+	return StateMsg{
+		X:      DequantizePos(rx),
+		Y:      DequantizePos(ry),
+		VX:     DequantizeVel(rvx),
+		VY:     DequantizeVel(rvy),
+		Aim:    DequantizeAim(raim),
+		HP:     b[11],
+		State:  b[12],
+		RawX:   rx,
+		RawY:   ry,
+		RawVX:  rvx,
+		RawVY:  rvy,
+		RawAim: raim,
 	}, true
 }
 
-func EncodeInput(dst []byte, msg InputMsg) []byte {
+// AppendPlayerState encodes a 14-byte OpSPlayerState relay frame directly from client bytes (zero alloc!).
+func AppendPlayerState(dst []byte, slot uint8, rawClientState []byte) []byte {
 	dst = dst[:0]
-	mx := int(math.Round(float64(msg.MoveX) * 127.0))
-	if mx < -127 {
-		mx = -127
-	} else if mx > 127 {
-		mx = 127
-	}
-	jet := int(math.Round(float64(msg.Jet) * 255.0))
-	if jet < 0 {
-		jet = 0
-	} else if jet > 255 {
-		jet = 255
-	}
-	var flags uint8
-	if msg.Fire {
-		flags |= InputFire
-	}
-	if msg.Reload {
-		flags |= InputReload
-	}
-	if msg.AdPaused {
-		flags |= InputAdPaused
-	}
-	flags |= (msg.WeaponIdx & 0x07) << InputWpnShift
-
-	dst = append(dst, OpCInput)
-	dst = binary.LittleEndian.AppendUint16(dst, msg.Seq)
-	dst = append(dst, byte(int8(mx)), byte(uint8(jet)))
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(QuantizeAim(msg.AimRad)))
-	dst = append(dst, flags)
-	return dst
+	dst = append(dst, OpSPlayerState, slot)
+	return append(dst, rawClientState[1:13]...)
 }
 
 // JoinRoomMsg represents decoded C_JOIN_ROOM.
@@ -173,7 +146,7 @@ func DecodeJoinRoom(b []byte) (JoinRoomMsg, bool) {
 		KillLimit:  b[pos+3],
 		MaxPlayers: b[pos+4],
 		IsPrivate:  b[pos+5] != 0,
-		WeaponMask: b[pos+6] | 0x01, // starter SMG always owned
+		WeaponMask: b[pos+6] | 0x01,
 		DefaultWpn: b[pos+7],
 		Overcharge: b[pos+8] != 0,
 	}
@@ -220,85 +193,20 @@ func AppendString(dst []byte, s string, maxLen int) []byte {
 	return append(dst, s...)
 }
 
-// SnapState packs a player's quantized state for delta comparison & encoding (zero alloc).
-type SnapState struct {
-	PosX     uint16
-	PosY     uint16
-	VelX     int16
-	VelY     int16
-	Aim      int16
-	HP       uint8
-	Fuel     uint8
-	State    uint8
-}
-
-func (s *SnapState) DiffMask(prev *SnapState, full bool) uint8 {
-	if full {
-		return DirtyPos | DirtyVel | DirtyAim | DirtyVitals
-	}
-	var m uint8
-	if s.PosX != prev.PosX || s.PosY != prev.PosY {
-		m |= DirtyPos
-	}
-	if s.VelX != prev.VelX || s.VelY != prev.VelY {
-		m |= DirtyVel
-	}
-	if s.Aim != prev.Aim {
-		m |= DirtyAim
-	}
-	if s.HP != prev.HP || s.Fuel != prev.Fuel || s.State != prev.State {
-		m |= DirtyVitals
-	}
-	return m
-}
-
-func AppendSnapshotHeader(dst []byte, tick, ackSeq, timeTenths uint16, phase, teamAScore, teamBScore uint8) []byte {
+// AppendShotRelay encodes an 11-byte OpSShot relay directly from a 10-byte OpCShot frame (zero alloc!).
+func AppendShotRelay(dst []byte, slot uint8, rawClientShot []byte) []byte {
 	dst = dst[:0]
-	dst = append(dst, OpSSnapshot)
-	dst = binary.LittleEndian.AppendUint16(dst, tick)
-	dst = binary.LittleEndian.AppendUint16(dst, ackSeq)
-	dst = binary.LittleEndian.AppendUint16(dst, timeTenths)
-	dst = append(dst, phase, teamAScore, teamBScore, 0) // last byte = player count (patched)
-	return dst
+	dst = append(dst, OpSShot, slot)
+	return append(dst, rawClientShot[1:10]...)
 }
 
-// AppendPlayerDelta appends a single dirty player record with zero heap allocations.
-func AppendPlayerDelta(dst []byte, slot, mask uint8, st *SnapState) []byte {
-	dst = append(dst, slot, mask)
-	if (mask & DirtyPos) != 0 {
-		dst = binary.LittleEndian.AppendUint16(dst, st.PosX)
-		dst = binary.LittleEndian.AppendUint16(dst, st.PosY)
-	}
-	if (mask & DirtyVel) != 0 {
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(st.VelX))
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(st.VelY))
-	}
-	if (mask & DirtyAim) != 0 {
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(st.Aim))
-	}
-	if (mask & DirtyVitals) != 0 {
-		dst = append(dst, st.HP, st.Fuel, st.State)
-	}
-	return dst
-}
-
-func AppendShot(dst []byte, slot, wpn uint8, x, y float32, aim float32, seed uint16) []byte {
-	dst = dst[:0]
-	dst = append(dst, OpSShot, slot, wpn)
-	dst = binary.LittleEndian.AppendUint16(dst, QuantizePos(x))
-	dst = binary.LittleEndian.AppendUint16(dst, QuantizePos(y))
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(QuantizeAim(aim)))
-	dst = binary.LittleEndian.AppendUint16(dst, seed)
-	return dst
-}
-
-func AppendHit(dst []byte, attacker, victim, dmg, newHP uint8, kbX, kbY float32, isKill bool) []byte {
+func AppendHit(dst []byte, attacker, victim, dmg, newHP uint8, kbX, kbY int8, isKill bool) []byte {
 	dst = dst[:0]
 	var flags uint8
 	if isKill {
 		flags |= HitFlagKill
 	}
-	return append(dst, OpSHit, attacker, victim, dmg, newHP, byte(QuantizeKB(kbX)), byte(QuantizeKB(kbY)), flags)
+	return append(dst, OpSHit, attacker, victim, dmg, newHP, byte(kbX), byte(kbY), flags)
 }
 
 func AppendDeath(dst []byte, victim, killer uint8, respawnTenths uint16, kKills, vDeaths, teamAScore, teamBScore uint8) []byte {
@@ -316,14 +224,22 @@ func AppendRespawn(dst []byte, slot uint8, x, y float32, wpn, hp, fuel uint8) []
 	return append(dst, wpn, hp, fuel)
 }
 
+func AppendRespawnRelay(dst []byte, slot uint8, rawClientRespawn []byte) []byte {
+	dst = dst[:0]
+	dst = append(dst, OpSRespawn, slot)
+	return append(dst, rawClientRespawn[1:8]...)
+}
+
 func AppendCrate(dst []byte, idx, state, hp uint8) []byte {
 	dst = dst[:0]
 	return append(dst, OpSCrate, idx, state, hp)
 }
 
-func AppendHeal(dst []byte, slot, amount, newHP uint8) []byte {
+func AppendClock(dst []byte, timeTenths uint16, phase, teamAScore, teamBScore uint8) []byte {
 	dst = dst[:0]
-	return append(dst, OpSHeal, slot, amount, newHP)
+	dst = append(dst, OpSClock)
+	dst = binary.LittleEndian.AppendUint16(dst, timeTenths)
+	return append(dst, phase, teamAScore, teamBScore)
 }
 
 func AppendPong(dst []byte, clientMsec uint32, serverTick uint16) []byte {

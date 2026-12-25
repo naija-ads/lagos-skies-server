@@ -1,6 +1,7 @@
 package netws
 
 import (
+	"encoding/binary"
 	"log"
 	"net"
 	"net/http"
@@ -96,6 +97,9 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	if tc, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 	defer conn.Close()
 	conn.SetReadLimit(protocol.MaxFrameBytes)
 
@@ -158,6 +162,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	lastRefill := time.Now()
 	var errBuf []byte
 
+	var pongBuf [16]byte
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(ReadTimeout))
 		msgType, data, err := conn.ReadMessage()
@@ -168,6 +173,16 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 			s.Tracker.AddIn(len(data))
 		}
 		if msgType != websocket.BinaryMessage || len(data) == 0 {
+			continue
+		}
+
+		// Answer Ping IMMEDIATELY on the WS goroutine (zero room-queue latency!)
+		if data[0] == protocol.OpCPing && len(data) == 5 {
+			cmsec := binary.LittleEndian.Uint32(data[1:5])
+			out := protocol.AppendPong(pongBuf[:0], cmsec, 0)
+			if sendFn(out) && s.Tracker != nil {
+				s.Tracker.AddOut(len(out))
+			}
 			continue
 		}
 

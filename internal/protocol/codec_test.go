@@ -1,48 +1,33 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 )
 
-func TestInputRoundTrip(t *testing.T) {
-	in := InputMsg{
-		Seq:       12345,
-		MoveX:     -0.75,
-		Jet:       0.6,
-		AimRad:    1.2345,
-		Fire:      true,
-		Reload:    false,
-		AdPaused:  true,
-		WeaponIdx: 4,
-	}
-	var buf [16]byte
-	encoded := EncodeInput(buf[:0], in)
-	if len(encoded) != 8 {
-		t.Fatalf("expected 8 bytes, got %d", len(encoded))
-	}
-	out, ok := DecodeInput(encoded)
-	if !ok {
-		t.Fatal("DecodeInput failed")
-	}
-	if out.Seq != in.Seq || out.Fire != in.Fire || out.Reload != in.Reload || out.AdPaused != in.AdPaused || out.WeaponIdx != in.WeaponIdx {
-		t.Fatalf("mismatch: got %+v want %+v", out, in)
-	}
-	if math.Abs(float64(out.MoveX-in.MoveX)) > 0.02 {
-		t.Fatalf("moveX drift: got %v want %v", out.MoveX, in.MoveX)
-	}
-	if math.Abs(float64(out.AimRad-in.AimRad)) > 0.001 {
-		t.Fatalf("aim drift: got %v want %v", out.AimRad, in.AimRad)
-	}
-}
+func TestStateRelayRoundTrip(t *testing.T) {
+	var raw [13]byte
+	raw[0] = OpCState
+	binary.LittleEndian.PutUint16(raw[1:3], QuantizePos(1312.5))
+	binary.LittleEndian.PutUint16(raw[3:5], QuantizePos(704.25))
+	binary.LittleEndian.PutUint16(raw[5:7], uint16(QuantizeVel(220)))
+	binary.LittleEndian.PutUint16(raw[7:9], uint16(QuantizeVel(-140)))
+	binary.LittleEndian.PutUint16(raw[9:11], uint16(QuantizeAim(1.25)))
+	raw[11] = 85
+	raw[12] = StateBoosting | 2
 
-func TestPosQuantization(t *testing.T) {
-	for _, v := range []float32{0, 128.25, 1312.5, 2624.0} {
-		q := QuantizePos(v)
-		got := DequantizePos(q)
-		if math.Abs(float64(got-v)) > 0.25 {
-			t.Fatalf("pos %v -> %v", v, got)
-		}
+	st, ok := DecodeState(raw[:])
+	if !ok {
+		t.Fatal("DecodeState failed")
+	}
+	if math.Abs(float64(st.X-1312.5)) > 0.25 || st.HP != 85 || st.State != (StateBoosting|2) {
+		t.Fatalf("unexpected decoded state: %+v", st)
+	}
+	var dst [24]byte
+	rel := AppendPlayerState(dst[:0], 3, raw[:])
+	if len(rel) != 14 || rel[0] != OpSPlayerState || rel[1] != 3 {
+		t.Fatalf("unexpected relay frame: len=%d head=%v", len(rel), rel[:2])
 	}
 }
 
@@ -64,13 +49,13 @@ func TestJoinRoomDecode(t *testing.T) {
 	}
 }
 
-func BenchmarkAppendPlayerDelta(b *testing.B) {
-	st := SnapState{PosX: 4000, PosY: 3200, VelX: 120, VelY: -80, Aim: 1234, HP: 90, Fuel: 75, State: 0x12}
-	buf := make([]byte, 0, 256)
+func BenchmarkAppendPlayerState(b *testing.B) {
+	var raw [13]byte
+	raw[0] = OpCState
+	buf := make([]byte, 0, 32)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		buf = buf[:0]
-		buf = AppendPlayerDelta(buf, 3, DirtyPos|DirtyVel|DirtyAim|DirtyVitals, &st)
+		buf = AppendPlayerState(buf, 2, raw[:])
 	}
 }

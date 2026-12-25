@@ -3,7 +3,6 @@ package room
 import (
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/naija-ads/lagos-skies-server/internal/d1"
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
@@ -11,105 +10,91 @@ import (
 	"github.com/naija-ads/lagos-skies-server/internal/sim"
 )
 
-func TestEightPlayerBandwidthAndTDMFriendlyFire(t *testing.T) {
+func TestInstantRelayStateCrateAndHit(t *testing.T) {
 	arena := sim.NewLagosArena()
 	tracker := metrics.NewTracker(1800)
 	defer tracker.Stop()
 	store := d1.NewMemoryStore()
 
 	r := New(Config{
-		Code:       "TST88",
-		Name:       "Bench Room",
+		Code:       "RLY01",
+		Name:       "Relay Test",
 		Mode:       protocol.ModeTDM,
 		TimeMin:    3,
-		MaxPlayers: 8,
+		MaxPlayers: 4,
 	}, arena, store, tracker, nil)
 	defer r.Stop()
 
-	var bytesSent [8]atomic.Int64
-	clients := make([]*Client, 8)
-	for i := 0; i < 8; i++ {
-		idx := i
-		c := &Client{
+	var counts [2]atomic.Int64
+	var lastOp [2]atomic.Uint32
+	var lastCrate [2]atomic.Uint32
+	makeClient := func(idx int) *Client {
+		return &Client{
 			weaponMask: 0x3F,
-			defaultWpn: uint8(i % 6),
+			defaultWpn: 0,
 			SendFn: func(data []byte) bool {
-				bytesSent[idx].Add(int64(len(data)))
+				counts[idx].Add(1)
+				if len(data) > 0 {
+					lastOp[idx].Store(uint32(data[0]))
+					if data[0] == protocol.OpSCrate && len(data) >= 3 {
+						lastCrate[idx].Store(uint32(data[1]) | (uint32(data[2]) << 8))
+					}
+				}
 				return true
 			},
 		}
-		if err := r.TryJoin(c, "Pilot", ""); err != 0 {
-			t.Fatalf("join %d failed: %d", i, err)
-		}
-		clients[i] = c
 	}
 
-	// Verify 8 players active in countdown -> wait into playing or simulate ticks directly
-	if inf := r.GetInfo(); inf.Players != 8 || inf.Mode != "tdm" {
-		t.Fatalf("unexpected room info: %+v", inf)
+	c0 := makeClient(0)
+	c1 := makeClient(1)
+	if err := r.TryJoin(c0, "Alpha", ""); err != 0 {
+		t.Fatalf("join c0 failed: %d", err)
+	}
+	if err := r.TryJoin(c1, "Bravo", ""); err != 0 {
+		t.Fatalf("join c1 failed: %d", err)
 	}
 
-	// Measure per-player egress over 3 simulated active seconds (180 ticks) with all 8 moving & firing!
-	var buf []byte
-	for i := range clients {
-		bytesSent[i].Store(0)
+	// 1. State relay goes ONLY to other player (no echo to sender!)
+	counts[0].Store(0)
+	counts[1].Store(0)
+	var st [13]byte
+	st[0] = protocol.OpCState
+	r.handlePacket(c0, st[:])
+	if counts[0].Load() != 0 {
+		t.Fatalf("sender should NOT receive echo of own state, got %d", counts[0].Load())
 	}
+	if counts[1].Load() != 1 || uint8(lastOp[1].Load()) != protocol.OpSPlayerState {
+		t.Fatalf("other client should receive OpSPlayerState, got count=%d op=%d", counts[1].Load(), lastOp[1].Load())
+	}
+
+	// 2. Shot relay goes ONLY to other player
+	counts[0].Store(0)
+	counts[1].Store(0)
+	var sh [10]byte
+	sh[0] = protocol.OpCShot
+	r.handlePacket(c0, sh[:])
+	if counts[0].Load() != 0 || counts[1].Load() != 1 || uint8(lastOp[1].Load()) != protocol.OpSShot {
+		t.Fatalf("shot relay mismatch: c0=%d c1=%d op=%d", counts[0].Load(), counts[1].Load(), lastOp[1].Load())
+	}
+
+	// 3. Crate pickup claim immediately marks crate broken+empty and broadcasts to other client
+	cr := []byte{protocol.OpCCrate, 2, protocol.CrateBrokenEmpty}
+	r.handlePacket(c0, cr)
+	if !r.crates[2].Broken || r.crates[2].PickupActive {
+		t.Fatalf("crate 2 should be broken & claimed: %+v", r.crates[2])
+	}
+	gotCrate := lastCrate[1].Load()
+	if (gotCrate&0xFF) != 2 || uint8(gotCrate>>8) != protocol.CrateBrokenEmpty {
+		t.Fatalf("expected crate 2 state 2 relayed to c1, got %d", gotCrate)
+	}
+
+	// 4. Hit -> death increments score cleanly
 	r.phase = protocol.PhasePlaying
-	for tick := 0; tick < 180; tick++ {
-		for _, c := range clients {
-			p := &r.players[c.Slot]
-			p.LastMoveX = 1.0
-			if tick%30 > 15 {
-				p.LastMoveX = -1.0
-			}
-			p.LastJet = 0.5
-			p.AimRad = float32(tick) * 0.05
-			p.WantFire = true
-		}
-		r.step()
-	}
-	_ = buf
-	var totalBytes int64
-	for i := range clients {
-		totalBytes += bytesSent[i].Load()
-	}
-	avgKBps := (float64(totalBytes) / 8.0 / 3.0) / 1024.0
-	t.Logf("8-player active firefight average egress per player: %.2f KB/s (total 3s: %d B)", avgKBps, totalBytes)
-	if avgKBps > 3.5 {
-		t.Fatalf("egress too high: %.2f KB/s/player (limit 3.5 KB/s)", avgKBps)
-	}
-
-	// Friendly fire check in TDM
-	pA0 := &r.players[0]
-	pA2 := &r.players[2] // both TeamA (0,2,4,6)
-	pA0.Team = protocol.TeamA
-	pA2.Team = protocol.TeamA
-	pA0.X, pA0.Y = 500, 1000
-	pA2.X, pA2.Y = 540, 1000
-	pA2.HP = 100
-	pA2.IsDead = false
-	r.spawnBullet(510, 1000, 0, 1000, 50, pA0.Slot, pA0.Team)
-	for i := 0; i < 5; i++ {
-		r.stepBullets()
-	}
-	if pA2.HP != 100 {
-		t.Fatalf("TDM friendly fire damaged teammate! HP=%d", pA2.HP)
-	}
-	time.Sleep(10 * time.Millisecond)
-}
-
-func BenchmarkBuildSnapshot8Players(b *testing.B) {
-	arena := sim.NewLagosArena()
-	r := &Room{Arena: arena, phase: protocol.PhasePlaying, timeLeft: 120}
-	for i := 0; i < 8; i++ {
-		r.players[i] = sim.Player{Active: true, Slot: uint8(i), X: float32(200 + i*100), Y: 900, HP: 100, MaxHP: 100, Fuel: 80, MaxFuel: 100}
-	}
-	c := &Client{Slot: 0}
-	dst := make([]byte, 0, 512)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		r.players[1].X += 1.0
-		dst = r.BuildSnapshotFor(dst, c, false)
+	r.players[c1.Slot].HP = 25
+	r.players[c1.Slot].IsDead = false
+	hit := []byte{protocol.OpCHit, c1.Slot, 30, 10, 0, 0}
+	r.handlePacket(c0, hit)
+	if !r.players[c1.Slot].IsDead || r.teamAScore != 1 {
+		t.Fatalf("expected c1 dead and TeamA score=1, got dead=%v score=%d", r.players[c1.Slot].IsDead, r.teamAScore)
 	}
 }

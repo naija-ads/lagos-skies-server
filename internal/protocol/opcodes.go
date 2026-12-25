@@ -1,25 +1,33 @@
 package protocol
 
 // Wire opcodes — little-endian binary WebSocket frames (opcode 0x02).
+// Client-authoritative instant relay protocol:
+//   - Clients simulate their own 30 FPS movement, bullets, and crate pickups locally.
+//   - Clients send OpCState ONLY while moving/aiming/changing state (0 B when idle!).
+//   - Server relays positions, bullets, hits, and crate events immediately (< 0.1 ms).
+
 // Client -> Server (0x01..0x0F)
 const (
-	OpCInput      uint8 = 0x01 // 8 B: op seq(u16) moveX(i8) jet(u8) aim(i16) flags(u8)
+	OpCState      uint8 = 0x01 // 13 B: op x(u16) y(u16) vx(i16) vy(i16) aim(i16) hp(u8) state(u8)
 	OpCPing       uint8 = 0x02 // 5 B: op clientMsec(u32)
-	OpCRespawnNow uint8 = 0x03 // 1 B: op
-	OpCJoinRoom   uint8 = 0x04 // var: action mode timeMin killLimit maxPlayers isPrivate wpnMask defWpn overcharge code roomName name token
+	OpCShot       uint8 = 0x03 // 10 B: op wpn(u8) x(u16) y(u16) aim(i16) seed(u16)
+	OpCJoinRoom   uint8 = 0x04 // var: join room handshake
 	OpCPlayAgain  uint8 = 0x05 // 4 B: op overcharge wpnMask defWpn
 	OpCSwitchTeam uint8 = 0x06 // 2 B: op team
+	OpCHit        uint8 = 0x07 // 6 B: op victimSlot(u8) dmg(u8) kbX(i8) kbY(i8) flags(u8)
+	OpCCrate      uint8 = 0x08 // 3 B: op crateIdx(u8) state(u8: 1=broken_pickup, 2=claimed)
+	OpCRespawn    uint8 = 0x09 // 8 B: op x(u16) y(u16) wpn(u8) hp(u8) fuel(u8)
 )
 
 // Server -> Client (0x10..0x2F)
 const (
-	OpSSnapshot    uint8 = 0x10 // delta-compressed world state
-	OpSShot        uint8 = 0x11 // 11 B: op slot wpn x(u16) y(u16) aim(i16) seed(u16)
-	OpSHit         uint8 = 0x12 // 8 B: op attacker victim dmg newHP kbX(i8) kbY(i8) flags
-	OpSDeath       uint8 = 0x13 // 9 B: op victim killer respawnTenths(u16) kKills vDeaths teamAScore teamBScore
-	OpSRespawn     uint8 = 0x14 // 9 B: op slot x(u16) y(u16) wpn hp fuel
-	OpSCrate       uint8 = 0x15 // 4 B: op crateIdx state hp
-	OpSHeal        uint8 = 0x16 // 4 B: op slot amount newHP
+	OpSPlayerState uint8 = 0x10 // 14 B: op slot(u8) x(u16) y(u16) vx(i16) vy(i16) aim(i16) hp(u8) state(u8)
+	OpSShot        uint8 = 0x11 // 11 B: op slot(u8) wpn(u8) x(u16) y(u16) aim(i16) seed(u16)
+	OpSHit         uint8 = 0x12 // 8 B: op attacker(u8) victim(u8) dmg(u8) newHP(u8) kbX(i8) kbY(i8) flags(u8)
+	OpSDeath       uint8 = 0x13 // 9 B: op victim(u8) killer(u8) respawnTenths(u16) kKills(u8) vDeaths(u8) teamAScore(u8) teamBScore(u8)
+	OpSRespawn     uint8 = 0x14 // 9 B: op slot(u8) x(u16) y(u16) wpn(u8) hp(u8) fuel(u8)
+	OpSCrate       uint8 = 0x15 // 4 B: op crateIdx(u8) state(u8) hp(u8)
+	OpSClock       uint8 = 0x16 // 6 B: op timeTenths(u16) phase(u8) teamAScore(u8) teamBScore(u8)
 	OpSRoomJoined  uint8 = 0x17 // initial room snapshot + roster
 	OpSPong        uint8 = 0x18 // 7 B: op clientMsec(u32) serverTick(u16)
 	OpSPlayerJoin  uint8 = 0x19 // remote player joined
@@ -58,24 +66,7 @@ const (
 	TeamDrw uint8 = 2
 )
 
-// Input flags
-const (
-	InputFire     uint8 = 1 << 0
-	InputReload   uint8 = 1 << 1
-	InputAdPaused uint8 = 1 << 2
-	InputWpnShift uint8 = 3
-	InputWpnMask  uint8 = 0x07 << 3
-)
-
-// Snapshot dirty bitmask
-const (
-	DirtyPos    uint8 = 1 << 0
-	DirtyVel    uint8 = 1 << 1
-	DirtyAim    uint8 = 1 << 2
-	DirtyVitals uint8 = 1 << 3
-)
-
-// Snapshot state byte (inside DirtyVitals)
+// State byte (inside OpCState / OpSPlayerState)
 const (
 	StateWpnMask   uint8 = 0x07
 	StateDead      uint8 = 1 << 3
