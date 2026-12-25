@@ -32,12 +32,12 @@ type Arena struct {
 func NewLagosArena() *Arena {
 	a := &Arena{
 		Spawns: [NumSpawns]Vec2{
-			{X: 256, Y: 1090},
-			{X: 1312, Y: 1150},
-			{X: 2368, Y: 1090},
-			{X: 736, Y: 896},
-			{X: 1888, Y: 896},
-			{X: 1312, Y: 640},
+			{X: 256, Y: 1115},
+			{X: 1312, Y: 1179},
+			{X: 2368, Y: 1115},
+			{X: 736, Y: 923},
+			{X: 1888, Y: 923},
+			{X: 1312, Y: 667},
 		},
 		Crates: [MaxCrates]Vec2{
 			{X: 260, Y: 1130},
