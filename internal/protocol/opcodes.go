@@ -95,8 +95,9 @@ const (
 	ErrCodeNotFound   uint8 = 3
 	ErrCodeServerBusy uint8 = 4
 	ErrCodeRateLimit    uint8 = 5
-	ErrCodeDraining     uint8 = 6
-	ErrCodeAuthRequired uint8 = 7
+	ErrCodeDraining         uint8 = 6
+	ErrCodeAuthRequired     uint8 = 7
+	ErrCodeUsernameRequired uint8 = 8
 )
 
 const (

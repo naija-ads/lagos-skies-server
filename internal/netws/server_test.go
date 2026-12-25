@@ -94,7 +94,31 @@ func TestServeWSRequiresGoogleAuth(t *testing.T) {
 		}
 	})
 
-	// 3. Valid Google-backed session succeeds and returns OpSRoomJoined
+	// 3. Default placeholder username rejected until user sets a custom callsign
+	t.Run("default_username_rejected", func(t *testing.T) {
+		tok, tokHash, err := auth.NewSessionToken()
+		if err != nil {
+			t.Fatalf("token gen failed: %v", err)
+		}
+		if _, err := store.SignInGoogle(context.Background(), "sub-ws-default", "new@lagos.dev", "LagosPilot42", 10, []string{"smg"}, tokHash, time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("seed user failed: %v", err)
+		}
+		conn := dial(t)
+		defer conn.Close()
+		if err := conn.WriteMessage(websocket.BinaryMessage, buildJoinFrame(protocol.JoinActionCreate, protocol.ModeFFA, "", "EkoRoom", "Ignored", tok)); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if len(msg) < 2 || msg[0] != protocol.OpSError || msg[1] != protocol.ErrCodeUsernameRequired {
+			t.Fatalf("expected OpSError/ErrCodeUsernameRequired(%d), got %v", protocol.ErrCodeUsernameRequired, msg)
+		}
+	})
+
+	// 4. Valid Google-backed session with custom username succeeds and returns OpSRoomJoined
 	t.Run("valid_session_create_room", func(t *testing.T) {
 		tok, tokHash, err := auth.NewSessionToken()
 		if err != nil {

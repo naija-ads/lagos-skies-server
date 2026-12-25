@@ -220,6 +220,11 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 				sendFn(errBuf)
 				continue
 			}
+			if auth.NeedsCustomUsername(u.Username) {
+				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeUsernameRequired, "Set a unique custom callsign before playing online")
+				sendFn(errBuf)
+				continue
+			}
 			userID := u.ID
 			playerName := u.Username
 			rm, errCode := s.MM.Join(msg, client, playerName, userID)

@@ -131,6 +131,7 @@ func main() {
 	mux.HandleFunc("/api/v1/auth/me", authHandler.Me)
 	mux.HandleFunc("/api/v1/auth/logout", authHandler.Logout)
 	mux.HandleFunc("/api/v1/profile/username", authHandler.UpdateUsername)
+	mux.HandleFunc("/api/v1/profile/check-username", authHandler.CheckUsername)
 	mux.HandleFunc("/api/v1/armory/buy", authHandler.BuyWeapon)
 	mux.HandleFunc("/api/v1/armory/equip", authHandler.EquipWeapon)
 	mux.HandleFunc("/api/v1/wallet/reward", authHandler.ClaimReward)

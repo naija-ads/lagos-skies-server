@@ -100,6 +100,15 @@ func ValidUsername(name string) bool {
 	return usernameRe.MatchString(strings.TrimSpace(name))
 }
 
+// NeedsCustomUsername returns true if the account still holds an auto-generated placeholder name.
+func NeedsCustomUsername(name string) bool {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if !ValidUsername(s) {
+		return true
+	}
+	return strings.HasPrefix(s, "lagospilot") || strings.HasPrefix(s, "pilot_")
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -142,9 +151,6 @@ func (h *Handler) GoogleSignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	preferred := strings.TrimSpace(body.PreferredUsername)
-	if preferred == "" {
-		preferred = id.Name
-	}
 	token, hashHex, err := NewSessionToken()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session_error"})
@@ -155,7 +161,11 @@ func (h *Handler) GoogleSignIn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": user})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":               token,
+		"user":                user,
+		"needs_custom_name":   NeedsCustomUsername(user.Username),
+	})
 }
 
 func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +174,38 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": user})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":              user,
+		"needs_custom_name": NeedsCustomUsername(user.Username),
+	})
+}
+
+func (h *Handler) CheckUsername(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("username"))
+	if !ValidUsername(name) {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "Use 3-16 letters, numbers, or _"})
+		return
+	}
+	if NeedsCustomUsername(name) {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "Choose a personal callsign (not LagosPilot or pilot_)"})
+		return
+	}
+	excludeID := ""
+	if tok := bearerToken(r); tok != "" {
+		if u, err := h.AuthenticateToken(r.Context(), tok); err == nil {
+			excludeID = u.ID
+		}
+	}
+	taken, err := h.Store.IsUsernameTaken(r.Context(), name, excludeID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"available": false, "reason": "Check failed"})
+		return
+	}
+	if taken {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false, "reason": "Callsign is already taken"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"available": true, "reason": "Callsign available!"})
 }
 
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +235,15 @@ func (h *Handler) UpdateUsername(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(body.Username)
 	if !ValidUsername(name) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Username must be 3-16 characters (letters, numbers, underscore)"})
+		return
+	}
+	if NeedsCustomUsername(name) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose a personal callsign (not LagosPilot or pilot_)"})
+		return
+	}
+	taken, tErr := h.Store.IsUsernameTaken(r.Context(), name, user.ID)
+	if tErr == nil && taken {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Username is already taken"})
 		return
 	}
 	updated, err := h.Store.UpdateUsername(r.Context(), user.ID, name)

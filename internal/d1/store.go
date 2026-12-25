@@ -63,6 +63,7 @@ type Store interface {
 	SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error)
 	GetUserBySession(ctx context.Context, tokenHash string) (User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
+	IsUsernameTaken(ctx context.Context, username, excludeUserID string) (bool, error)
 	UpdateUsername(ctx context.Context, userID, username string) (User, error)
 	BuyWeapon(ctx context.Context, userID, weaponID string) (User, error)
 	EquipWeapon(ctx context.Context, userID, weaponID string) (User, error)
@@ -258,7 +259,11 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 		}
 		owned := sanitizeOwned(localOwned)
 		ownedJSON, _ := json.Marshal(owned)
-		base := sanitizeUsername(preferredName, "LagosPilot")
+		cleanPref := strings.ToLower(strings.TrimSpace(preferredName))
+		base := sanitizeUsername(preferredName, "")
+		if base == "" || strings.HasPrefix(cleanPref, "lagospilot") || strings.HasPrefix(cleanPref, "pilot_") {
+			base = "pilot_" + strings.ReplaceAll(uuid.NewString()[:6], "-", "")
+		}
 		u = User{
 			ID:              uuid.NewString(),
 			GoogleSub:       sub,
@@ -326,6 +331,14 @@ func (c *Client) GetUserBySession(ctx context.Context, tokenHash string) (User, 
 func (c *Client) DeleteSession(ctx context.Context, tokenHash string) error {
 	_, _, err := c.query(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
 	return err
+}
+
+func (c *Client) IsUsernameTaken(ctx context.Context, username, excludeUserID string) (bool, error) {
+	rows, _, err := c.query(ctx, `SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ? LIMIT 1`, username, excludeUserID)
+	if err != nil {
+		return false, err
+	}
+	return len(rows) > 0, nil
 }
 
 func (c *Client) UpdateUsername(ctx context.Context, userID, username string) (User, error) {
@@ -501,7 +514,11 @@ func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName 
 	if coins > 500 {
 		coins = 500
 	}
-	name := sanitizeUsername(preferredName, "LagosPilot")
+	cleanPref := strings.ToLower(strings.TrimSpace(preferredName))
+	name := sanitizeUsername(preferredName, "")
+	if name == "" || strings.HasPrefix(cleanPref, "lagospilot") || strings.HasPrefix(cleanPref, "pilot_") {
+		name = "pilot_" + strings.ReplaceAll(uuid.NewString()[:6], "-", "")
+	}
 	for m.usernameTakenLocked(name, "") {
 		if len(name) > 12 {
 			name = name[:12]
@@ -557,6 +574,12 @@ func (m *MemoryStore) DeleteSession(_ context.Context, tokenHash string) error {
 	delete(m.sessions, tokenHash)
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *MemoryStore) IsUsernameTaken(_ context.Context, username, excludeUserID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.usernameTakenLocked(username, excludeUserID), nil
 }
 
 func (m *MemoryStore) UpdateUsername(_ context.Context, userID, username string) (User, error) {

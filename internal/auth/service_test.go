@@ -50,6 +50,24 @@ func TestGoogleAuthUsernameAndArmoryFlow(t *testing.T) {
 		t.Fatalf("username update failed: %d %s", rec.Code, rec.Body.String())
 	}
 
+	// 2b. CheckUsername reports taken for LagosAce_99 (other user) and available for a new callsign
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/profile/check-username?username=LagosAce_99", nil)
+	rec = httptest.NewRecorder()
+	h.CheckUsername(rec, req)
+	var chk1 struct{ Available bool `json:"available"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &chk1)
+	if chk1.Available {
+		t.Fatalf("expected LagosAce_99 to be unavailable to anonymous check")
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/profile/check-username?username=EkoSniper7", nil)
+	rec = httptest.NewRecorder()
+	h.CheckUsername(rec, req)
+	var chk2 struct{ Available bool `json:"available"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &chk2)
+	if !chk2.Available {
+		t.Fatalf("expected EkoSniper7 to be available")
+	}
+
 	// 3. Buy 9ja Sidearm (12 coins -> 18 left)
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/armory/buy", bytes.NewBufferString(`{"weapon_id":"pistol"}`))
 	req.Header.Set("Authorization", "Bearer "+resp.Token)
