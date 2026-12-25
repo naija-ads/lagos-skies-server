@@ -209,14 +209,19 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 				sendFn(errBuf)
 				return
 			}
-			playerName := msg.Name
-			userID := ""
-			if msg.Token != "" && s.Auth != nil {
-				if u, aErr := s.Auth.AuthenticateToken(r.Context(), msg.Token); aErr == nil {
-					userID = u.ID
-					playerName = u.Username
-				}
+			if msg.Token == "" || s.Auth == nil {
+				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeAuthRequired, "Sign in with Google to create or join an online room")
+				sendFn(errBuf)
+				continue
 			}
+			u, aErr := s.Auth.AuthenticateToken(r.Context(), msg.Token)
+			if aErr != nil || u.ID == "" {
+				errBuf = protocol.AppendError(errBuf, protocol.ErrCodeAuthRequired, "Sign in with Google to create or join an online room")
+				sendFn(errBuf)
+				continue
+			}
+			userID := u.ID
+			playerName := u.Username
 			rm, errCode := s.MM.Join(msg, client, playerName, userID)
 			if errCode != 0 {
 				reason := "Could not join room"
