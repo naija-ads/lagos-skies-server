@@ -1,0 +1,218 @@
+package matchmaker
+
+import (
+	"crypto/rand"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/naija-ads/lagos-skies-server/internal/d1"
+	"github.com/naija-ads/lagos-skies-server/internal/metrics"
+	"github.com/naija-ads/lagos-skies-server/internal/protocol"
+	"github.com/naija-ads/lagos-skies-server/internal/room"
+	"github.com/naija-ads/lagos-skies-server/internal/sim"
+)
+
+const codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+type Manager struct {
+	mu         sync.RWMutex
+	rooms      map[string]*room.Room
+	arena      *sim.Arena
+	store      d1.Store
+	tracker    *metrics.Tracker
+	maxRooms   int
+	maxPlayers int
+}
+
+func NewManager(arena *sim.Arena, store d1.Store, tracker *metrics.Tracker, maxRooms, maxPlayers int) *Manager {
+	if maxRooms <= 0 {
+		maxRooms = 50
+	}
+	if maxPlayers <= 0 {
+		maxPlayers = 200
+	}
+	return &Manager{
+		rooms:      make(map[string]*room.Room),
+		arena:      arena,
+		store:      store,
+		tracker:    tracker,
+		maxRooms:   maxRooms,
+		maxPlayers: maxPlayers,
+	}
+}
+
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	list := make([]*room.Room, 0, len(m.rooms))
+	for _, r := range m.rooms {
+		list = append(list, r)
+	}
+	m.rooms = make(map[string]*room.Room)
+	m.mu.Unlock()
+	for _, r := range list {
+		r.Stop()
+	}
+}
+
+func (m *Manager) generateCodeLocked() string {
+	var raw [5]byte
+	for attempt := 0; attempt < 20; attempt++ {
+		_, _ = rand.Read(raw[:])
+		var out [5]byte
+		for i := range out {
+			out[i] = codeAlphabet[int(raw[i])%len(codeAlphabet)]
+		}
+		code := string(out[:])
+		if _, exists := m.rooms[code]; !exists {
+			return code
+		}
+	}
+	return "LAG99"
+}
+
+func (m *Manager) totalPlayersLocked() int {
+	n := 0
+	for _, r := range m.rooms {
+		n += r.GetInfo().Players
+	}
+	return n
+}
+
+func (m *Manager) updateCounts() {
+	m.mu.RLock()
+	rooms := len(m.rooms)
+	players := m.totalPlayersLocked()
+	m.mu.RUnlock()
+	if m.tracker != nil {
+		m.tracker.SetCounts(rooms, players)
+	}
+}
+
+func (m *Manager) ListPublicRooms() []room.Info {
+	m.mu.RLock()
+	out := make([]room.Info, 0, len(m.rooms))
+	for _, r := range m.rooms {
+		if r.Cfg.IsPrivate {
+			continue
+		}
+		inf := r.GetInfo()
+		if inf.Players >= inf.MaxPlayers {
+			continue
+		}
+		out = append(out, inf)
+	}
+	m.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Players > out[j].Players
+	})
+	return out
+}
+
+func (m *Manager) DeleteRoom(code string) {
+	m.mu.Lock()
+	if r, ok := m.rooms[code]; ok {
+		delete(m.rooms, code)
+		r.Stop()
+	}
+	m.mu.Unlock()
+	m.updateCounts()
+}
+
+func (m *Manager) Join(msg protocol.JoinRoomMsg, c *room.Client, playerName, userID string) (*room.Room, uint8) {
+	c.ConfigureLoadout(msg.WeaponMask, msg.DefaultWpn, msg.Overcharge)
+	cleanName := strings.TrimSpace(playerName)
+	if cleanName == "" {
+		cleanName = "LagosPilot"
+	}
+	if len(cleanName) > protocol.MaxNameLen {
+		cleanName = cleanName[:protocol.MaxNameLen]
+	}
+
+	switch msg.Action {
+	case protocol.JoinActionJoinCode:
+		code := strings.ToUpper(strings.TrimSpace(msg.Code))
+		m.mu.RLock()
+		r, ok := m.rooms[code]
+		total := m.totalPlayersLocked()
+		m.mu.RUnlock()
+		if !ok {
+			return nil, protocol.ErrCodeNotFound
+		}
+		if total >= m.maxPlayers {
+			return nil, protocol.ErrCodeServerBusy
+		}
+		if errCode := r.TryJoin(c, cleanName, userID); errCode != 0 {
+			return nil, errCode
+		}
+		m.updateCounts()
+		return r, 0
+
+	case protocol.JoinActionCreate:
+		r, errCode := m.createAndJoin(room.Config{
+			Name:       strings.TrimSpace(msg.RoomName),
+			Mode:       msg.Mode,
+			TimeMin:    msg.TimeMin,
+			KillLimit:  msg.KillLimit,
+			MaxPlayers: msg.MaxPlayers,
+			IsPrivate:  msg.IsPrivate,
+		}, c, cleanName, userID)
+		return r, errCode
+
+	default: // Quick Play: prefer open public room matching mode with most players
+		m.mu.RLock()
+		var best *room.Room
+		bestCount := -1
+		total := m.totalPlayersLocked()
+		for _, r := range m.rooms {
+			if r.Cfg.IsPrivate || r.Cfg.Mode != msg.Mode {
+				continue
+			}
+			inf := r.GetInfo()
+			if inf.Players >= inf.MaxPlayers || inf.Phase == "match_over" {
+				continue
+			}
+			if inf.Players > bestCount {
+				best = r
+				bestCount = inf.Players
+			}
+		}
+		m.mu.RUnlock()
+		if total >= m.maxPlayers {
+			return nil, protocol.ErrCodeServerBusy
+		}
+		if best != nil {
+			if errCode := best.TryJoin(c, cleanName, userID); errCode == 0 {
+				m.updateCounts()
+				return best, 0
+			}
+		}
+		r, errCode := m.createAndJoin(room.Config{
+			Mode:       msg.Mode,
+			TimeMin:    3,
+			KillLimit:  0,
+			MaxPlayers: 8,
+			IsPrivate:  false,
+		}, c, cleanName, userID)
+		return r, errCode
+	}
+}
+
+func (m *Manager) createAndJoin(cfg room.Config, c *room.Client, name, userID string) (*room.Room, uint8) {
+	m.mu.Lock()
+	if len(m.rooms) >= m.maxRooms || m.totalPlayersLocked() >= m.maxPlayers {
+		m.mu.Unlock()
+		return nil, protocol.ErrCodeServerBusy
+	}
+	cfg.Code = m.generateCodeLocked()
+	r := room.New(cfg, m.arena, m.store, m.tracker, m.DeleteRoom)
+	m.rooms[cfg.Code] = r
+	m.mu.Unlock()
+
+	if errCode := r.TryJoin(c, name, userID); errCode != 0 {
+		m.DeleteRoom(cfg.Code)
+		return nil, errCode
+	}
+	m.updateCounts()
+	return r, 0
+}

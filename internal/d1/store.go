@@ -1,0 +1,658 @@
+package d1
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/naija-ads/lagos-skies-server/internal/sim"
+)
+
+var (
+	ErrNotFound     = errors.New("not found")
+	ErrUsernameUsed = errors.New("username already taken")
+	ErrInsufficient = errors.New("insufficient coins")
+	ErrAlreadyOwned = errors.New("weapon already owned")
+	ErrInvalidWpn   = errors.New("invalid weapon")
+	ErrRateLimited  = errors.New("reward claim too soon")
+	ErrDupClaim     = errors.New("reward already claimed")
+)
+
+type User struct {
+	ID              string   `json:"id"`
+	GoogleSub       string   `json:"-"`
+	Email           string   `json:"email"`
+	Username        string   `json:"username"`
+	Coins           int      `json:"coins"`
+	OwnedWeapons    []string `json:"owned_weapons"`
+	DefaultWeaponID string   `json:"default_weapon_id"`
+	TotalKills      int      `json:"total_kills"`
+	TotalDeaths     int      `json:"total_deaths"`
+	MatchesPlayed   int      `json:"matches_played"`
+	Wins            int      `json:"wins"`
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at"`
+}
+
+type MatchSummary struct {
+	RoomCode    string
+	Mode        string
+	WinnerName  string
+	DurationSec int
+	PlayerCount int
+	Players     []PlayerMatchStat
+}
+
+type PlayerMatchStat struct {
+	UserID string
+	Kills  int
+	Deaths int
+	Won    bool
+}
+
+type Store interface {
+	SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error)
+	GetUserBySession(ctx context.Context, tokenHash string) (User, error)
+	DeleteSession(ctx context.Context, tokenHash string) error
+	UpdateUsername(ctx context.Context, userID, username string) (User, error)
+	BuyWeapon(ctx context.Context, userID, weaponID string) (User, error)
+	EquipWeapon(ctx context.Context, userID, weaponID string) (User, error)
+	ClaimReward(ctx context.Context, userID, claimID string, amount int) (int, error)
+	RecordMatch(ctx context.Context, summary MatchSummary) error
+}
+
+// --- Cloudflare D1 REST Client ---
+
+type Client struct {
+	endpoint string
+	token    string
+	http     *http.Client
+}
+
+type d1Stmt struct {
+	SQL    string   `json:"sql"`
+	Params []string `json:"params,omitempty"`
+}
+
+type d1Envelope struct {
+	Success bool `json:"success"`
+	Errors  []struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"errors"`
+	Result []struct {
+		Success bool `json:"success"`
+		Meta    struct {
+			Changes int64 `json:"changes"`
+		} `json:"meta"`
+		Results struct {
+			Columns []string `json:"columns"`
+			Rows    [][]any  `json:"rows"`
+		} `json:"results"`
+	} `json:"result"`
+}
+
+func NewD1Store(accountID, databaseID, token string) (*Client, error) {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(databaseID) == "" || strings.TrimSpace(token) == "" {
+		return nil, errors.New("D1_ACCOUNT_ID, D1_DATABASE_ID, D1_API_TOKEN required")
+	}
+	endpoint := "https://api.cloudflare.com/client/v4/accounts/" + url.PathEscape(strings.TrimSpace(accountID)) +
+		"/d1/database/" + url.PathEscape(strings.TrimSpace(databaseID)) + "/raw"
+	return &Client{
+		endpoint: endpoint,
+		token:    strings.TrimSpace(token),
+		http:     &http.Client{Timeout: 10 * time.Second},
+	}, nil
+}
+
+func (c *Client) query(ctx context.Context, sql string, params ...string) ([][]any, int64, error) {
+	body, err := json.Marshal(d1Stmt{SQL: sql, Params: params})
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, 0, err
+	}
+	var env d1Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, 0, fmt.Errorf("d1 decode: %w", err)
+	}
+	if resp.StatusCode >= 400 || !env.Success || len(env.Result) == 0 {
+		if len(env.Errors) > 0 {
+			return nil, 0, fmt.Errorf("d1 error %d: %s", env.Errors[0].Code, env.Errors[0].Message)
+		}
+		return nil, 0, fmt.Errorf("d1 status %d", resp.StatusCode)
+	}
+	return env.Result[0].Results.Rows, env.Result[0].Meta.Changes, nil
+}
+
+func asStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+func asInt(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case string:
+		var n int
+		fmt.Sscanf(x, "%d", &n)
+		return n
+	default:
+		return 0
+	}
+}
+
+func scanUser(row []any) User {
+	u := User{
+		ID:              asStr(row[0]),
+		GoogleSub:       asStr(row[1]),
+		Email:           asStr(row[2]),
+		Username:        asStr(row[3]),
+		Coins:           asInt(row[4]),
+		DefaultWeaponID: asStr(row[6]),
+		TotalKills:      asInt(row[7]),
+		TotalDeaths:     asInt(row[8]),
+		MatchesPlayed:   asInt(row[9]),
+		Wins:            asInt(row[10]),
+		CreatedAt:       asStr(row[11]),
+		UpdatedAt:       asStr(row[12]),
+	}
+	_ = json.Unmarshal([]byte(asStr(row[5])), &u.OwnedWeapons)
+	u.OwnedWeapons = sanitizeOwned(u.OwnedWeapons)
+	if u.DefaultWeaponID == "" || !contains(u.OwnedWeapons, u.DefaultWeaponID) {
+		u.DefaultWeaponID = "smg"
+	}
+	return u
+}
+
+func sanitizeOwned(in []string) []string {
+	seen := map[string]bool{"smg": true}
+	out := []string{"smg"}
+	for _, wid := range in {
+		if sim.WeaponIndexByID(wid) >= 0 && !seen[wid] {
+			seen[wid] = true
+			out = append(out, wid)
+		}
+	}
+	return out
+}
+
+func contains(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeUsername(raw, fallback string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 14 {
+			break
+		}
+	}
+	out := b.String()
+	if len(out) < 3 {
+		out = fallback
+	}
+	if len(out) > 16 {
+		out = out[:16]
+	}
+	return out
+}
+
+const userCols = `id, google_sub, email, username, coins, owned_weapons, default_weapon_id, total_kills, total_deaths, matches_played, wins, created_at, updated_at`
+
+func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE google_sub = ? LIMIT 1`, sub)
+	if err != nil {
+		return User{}, err
+	}
+	var u User
+	if len(rows) > 0 {
+		u = scanUser(rows[0])
+	} else {
+		coins := localCoins
+		if coins < 10 {
+			coins = 10
+		}
+		if coins > 500 {
+			coins = 500
+		}
+		owned := sanitizeOwned(localOwned)
+		ownedJSON, _ := json.Marshal(owned)
+		base := sanitizeUsername(preferredName, "LagosPilot")
+		u = User{
+			ID:              uuid.NewString(),
+			GoogleSub:       sub,
+			Email:           email,
+			Username:        base,
+			Coins:           coins,
+			OwnedWeapons:    owned,
+			DefaultWeaponID: "smg",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		// Retry username with random suffix on uniqueness collision
+		var inserted bool
+		for attempt := 0; attempt < 5; attempt++ {
+			cand := base
+			if attempt > 0 {
+				suffix := uuid.NewString()[:3]
+				if len(cand) > 12 {
+					cand = cand[:12]
+				}
+				cand = cand + "_" + suffix
+			}
+			_, _, iErr := c.query(ctx,
+				`INSERT INTO users (`+userCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
+				u.ID, sub, email, cand, fmt.Sprint(coins), string(ownedJSON), "smg", now, now)
+			if iErr == nil {
+				u.Username = cand
+				inserted = true
+				break
+			}
+			if !strings.Contains(strings.ToLower(iErr.Error()), "unique") {
+				return User{}, iErr
+			}
+		}
+		if !inserted {
+			return User{}, ErrUsernameUsed
+		}
+	}
+
+	_, _, err = c.query(ctx,
+		`INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)`,
+		tokenHash, u.ID, expiresAt.UTC().Format(time.RFC3339), now)
+	if err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
+func (c *Client) GetUserBySession(ctx context.Context, tokenHash string) (User, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	rows, _, err := c.query(ctx,
+		`SELECT u.id, u.google_sub, u.email, u.username, u.coins, u.owned_weapons, u.default_weapon_id, u.total_kills, u.total_deaths, u.matches_played, u.wins, u.created_at, u.updated_at
+		 FROM sessions s JOIN users u ON u.id = s.user_id
+		 WHERE s.token_hash = ? AND s.expires_at > ? LIMIT 1`,
+		tokenHash, now)
+	if err != nil {
+		return User{}, err
+	}
+	if len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	return scanUser(rows[0]), nil
+}
+
+func (c *Client) DeleteSession(ctx context.Context, tokenHash string) error {
+	_, _, err := c.query(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+func (c *Client) UpdateUsername(ctx context.Context, userID, username string) (User, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, ch, err := c.query(ctx, `UPDATE users SET username = ?, updated_at = ? WHERE id = ?`, username, now, userID)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return User{}, ErrUsernameUsed
+		}
+		return User{}, err
+	}
+	if ch == 0 {
+		return User{}, ErrNotFound
+	}
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	return scanUser(rows[0]), nil
+}
+
+func (c *Client) BuyWeapon(ctx context.Context, userID, weaponID string) (User, error) {
+	wIdx := sim.WeaponIndexByID(weaponID)
+	if wIdx < 0 {
+		return User{}, ErrInvalidWpn
+	}
+	price := sim.Weapons[wIdx].Price
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	u := scanUser(rows[0])
+	if contains(u.OwnedWeapons, weaponID) {
+		return u, ErrAlreadyOwned
+	}
+	if u.Coins < price {
+		return User{}, ErrInsufficient
+	}
+	nextOwned := append(u.OwnedWeapons, weaponID)
+	ownedJSON, _ := json.Marshal(nextOwned)
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, ch, err := c.query(ctx,
+		`UPDATE users SET coins = coins - ?, owned_weapons = ?, updated_at = ? WHERE id = ? AND coins >= ?`,
+		fmt.Sprint(price), string(ownedJSON), now, userID, fmt.Sprint(price))
+	if err != nil {
+		return User{}, err
+	}
+	if ch == 0 {
+		return User{}, ErrInsufficient
+	}
+	u.Coins -= price
+	u.OwnedWeapons = nextOwned
+	u.UpdatedAt = now
+	return u, nil
+}
+
+func (c *Client) EquipWeapon(ctx context.Context, userID, weaponID string) (User, error) {
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	u := scanUser(rows[0])
+	if !contains(u.OwnedWeapons, weaponID) {
+		return User{}, ErrInvalidWpn
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _, err = c.query(ctx, `UPDATE users SET default_weapon_id = ?, updated_at = ? WHERE id = ?`, weaponID, now, userID)
+	if err != nil {
+		return User{}, err
+	}
+	u.DefaultWeaponID = weaponID
+	u.UpdatedAt = now
+	return u, nil
+}
+
+func (c *Client) ClaimReward(ctx context.Context, userID, claimID string, amount int) (int, error) {
+	now := time.Now().UTC()
+	cutoff := now.Add(-12 * time.Second).Format(time.RFC3339)
+	rows, _, err := c.query(ctx, `SELECT created_at FROM reward_claims WHERE user_id = ? AND created_at > ? LIMIT 1`, userID, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) > 0 {
+		return 0, ErrRateLimited
+	}
+	nowStr := now.Format(time.RFC3339)
+	_, _, err = c.query(ctx,
+		`INSERT INTO reward_claims (claim_id, user_id, coins, created_at) VALUES (?, ?, ?, ?)`,
+		claimID, userID, fmt.Sprint(amount), nowStr)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return 0, ErrDupClaim
+		}
+		return 0, err
+	}
+	_, _, err = c.query(ctx, `UPDATE users SET coins = coins + ?, updated_at = ? WHERE id = ?`, fmt.Sprint(amount), nowStr, userID)
+	if err != nil {
+		return 0, err
+	}
+	cRows, _, err := c.query(ctx, `SELECT coins FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(cRows) == 0 {
+		return 0, err
+	}
+	return asInt(cRows[0][0]), nil
+}
+
+func (c *Client) RecordMatch(ctx context.Context, summary MatchSummary) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := func() (int64, error) {
+		_, ch, e := c.query(ctx,
+			`INSERT INTO match_history (id, room_code, mode, winner_name, duration_sec, player_count, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			uuid.NewString(), summary.RoomCode, summary.Mode, summary.WinnerName, fmt.Sprint(summary.DurationSec), fmt.Sprint(summary.PlayerCount), now)
+		return ch, e
+	}()
+	if err != nil {
+		return err
+	}
+	for _, p := range summary.Players {
+		if p.UserID == "" {
+			continue
+		}
+		winInc := 0
+		if p.Won {
+			winInc = 1
+		}
+		_, _, _ = c.query(ctx,
+			`UPDATE users SET coins = coins + ?, total_kills = total_kills + ?, total_deaths = total_deaths + ?, matches_played = matches_played + 1, wins = wins + ?, updated_at = ? WHERE id = ?`,
+			fmt.Sprint(p.Kills), fmt.Sprint(p.Kills), fmt.Sprint(p.Deaths), fmt.Sprint(winInc), now, p.UserID)
+	}
+	return nil
+}
+
+// --- In-Memory Store (local dev & unit tests when D1 env vars are unset) ---
+
+type MemoryStore struct {
+	mu       sync.Mutex
+	users    map[string]User // id -> User
+	bySub    map[string]string
+	sessions map[string]struct {
+		userID string
+		exp    time.Time
+	}
+	claims   map[string]bool
+	lastClaim map[string]time.Time
+}
+
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		users:     make(map[string]User),
+		bySub:     make(map[string]string),
+		sessions:  make(map[string]struct{ userID string; exp time.Time }),
+		claims:    make(map[string]bool),
+		lastClaim: make(map[string]time.Time),
+	}
+}
+
+func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if uid, ok := m.bySub[sub]; ok {
+		u := m.users[uid]
+		m.sessions[tokenHash] = struct {
+			userID string
+			exp    time.Time
+		}{uid, expiresAt}
+		return u, nil
+	}
+	coins := localCoins
+	if coins < 10 {
+		coins = 10
+	}
+	if coins > 500 {
+		coins = 500
+	}
+	name := sanitizeUsername(preferredName, "LagosPilot")
+	for m.usernameTakenLocked(name, "") {
+		if len(name) > 12 {
+			name = name[:12]
+		}
+		name = name + "_" + uuid.NewString()[:3]
+	}
+	u := User{
+		ID:              uuid.NewString(),
+		GoogleSub:       sub,
+		Email:           email,
+		Username:        name,
+		Coins:           coins,
+		OwnedWeapons:    sanitizeOwned(localOwned),
+		DefaultWeaponID: "smg",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	m.users[u.ID] = u
+	m.bySub[sub] = u.ID
+	m.sessions[tokenHash] = struct {
+		userID string
+		exp    time.Time
+	}{u.ID, expiresAt}
+	return u, nil
+}
+
+func (m *MemoryStore) usernameTakenLocked(name, excludeID string) bool {
+	low := strings.ToLower(name)
+	for id, u := range m.users {
+		if id != excludeID && strings.ToLower(u.Username) == low {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MemoryStore) GetUserBySession(_ context.Context, tokenHash string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[tokenHash]
+	if !ok || time.Now().After(s.exp) {
+		return User{}, ErrNotFound
+	}
+	u, ok := m.users[s.userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return u, nil
+}
+
+func (m *MemoryStore) DeleteSession(_ context.Context, tokenHash string) error {
+	m.mu.Lock()
+	delete(m.sessions, tokenHash)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *MemoryStore) UpdateUsername(_ context.Context, userID, username string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if m.usernameTakenLocked(username, userID) {
+		return User{}, ErrUsernameUsed
+	}
+	u.Username = username
+	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) BuyWeapon(_ context.Context, userID, weaponID string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wIdx := sim.WeaponIndexByID(weaponID)
+	if wIdx < 0 {
+		return User{}, ErrInvalidWpn
+	}
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if contains(u.OwnedWeapons, weaponID) {
+		return u, ErrAlreadyOwned
+	}
+	price := sim.Weapons[wIdx].Price
+	if u.Coins < price {
+		return User{}, ErrInsufficient
+	}
+	u.Coins -= price
+	u.OwnedWeapons = append(u.OwnedWeapons, weaponID)
+	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) EquipWeapon(_ context.Context, userID, weaponID string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if !contains(u.OwnedWeapons, weaponID) {
+		return User{}, ErrInvalidWpn
+	}
+	u.DefaultWeaponID = weaponID
+	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) ClaimReward(_ context.Context, userID, claimID string, amount int) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.claims[claimID] {
+		return 0, ErrDupClaim
+	}
+	if last, ok := m.lastClaim[userID]; ok && time.Since(last) < 12*time.Second {
+		return 0, ErrRateLimited
+	}
+	u, ok := m.users[userID]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	m.claims[claimID] = true
+	m.lastClaim[userID] = time.Now()
+	u.Coins += amount
+	m.users[userID] = u
+	return u.Coins, nil
+}
+
+func (m *MemoryStore) RecordMatch(_ context.Context, summary MatchSummary) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range summary.Players {
+		if p.UserID == "" {
+			continue
+		}
+		if u, ok := m.users[p.UserID]; ok {
+			u.Coins += p.Kills
+			u.TotalKills += p.Kills
+			u.TotalDeaths += p.Deaths
+			u.MatchesPlayed++
+			if p.Won {
+				u.Wins++
+			}
+			m.users[p.UserID] = u
+		}
+	}
+	return nil
+}
