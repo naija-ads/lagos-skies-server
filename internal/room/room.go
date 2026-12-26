@@ -431,6 +431,14 @@ func (r *Room) removeClient(c *Client) {
 	if slot < 0 || slot >= 8 || r.clients[slot] != c {
 		return
 	}
+	leaving := r.players[slot]
+	if r.Store != nil && r.matchStarted && leaving.UserID != "" && (leaving.Kills > 0 || leaving.Deaths > 0) {
+		go func(uid string, kills, deaths int) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			_ = r.Store.AddOnlineLeaveStats(ctx, uid, kills, deaths)
+		}(leaving.UserID, leaving.Kills, leaving.Deaths)
+	}
 	r.clients[slot] = nil
 	r.players[slot] = sim.Player{}
 	r.relayBuf = protocol.AppendPlayerLeave(r.relayBuf, uint8(slot))
@@ -846,14 +854,16 @@ func (r *Room) finishMatch() {
 	}
 	summary.PlayerCount = int(cnt)
 	r.relayBuf[countIdx] = cnt
-	r.broadcastAll(r.relayBuf)
+	matchOverPkt := append([]byte(nil), r.relayBuf...)
 
-	// Move finished players to postMatch staging so ONLY players who click Play Again
-	// enter the next arena (idle Match Over players never spawn as ghosts or start countdowns).
+	// Collect recipients BEFORE clearing active seats, then publish room state BEFORE
+	// delivering OpSMatchOver so any immediate lobby/room check sees phase="match_over" & players=0.
+	recipients := make([]*Client, 0, len(r.spectators)+8)
 	for i := range r.players {
 		if r.players[i].Active {
 			c := r.clients[i]
 			if c != nil {
+				recipients = append(recipients, c)
 				r.postMatch[c] = postMatchSeat{
 					Name:   r.players[i].Name,
 					UserID: r.players[i].UserID,
@@ -863,6 +873,12 @@ func (r *Room) finishMatch() {
 			r.players[i] = sim.Player{}
 		}
 	}
+	for sc := range r.spectators {
+		if sc != nil {
+			recipients = append(recipients, sc)
+		}
+	}
+	wasStarted := r.matchStarted
 	r.matchStarted = false
 	r.teamAScore = 0
 	r.teamBScore = 0
@@ -878,7 +894,13 @@ func (r *Room) finishMatch() {
 	}
 	r.publishInfo()
 
-	if r.Store != nil && r.matchStarted {
+	for _, c := range recipients {
+		if c.SendFn != nil && c.SendFn(matchOverPkt) && r.Tracker != nil {
+			r.Tracker.AddOut(len(matchOverPkt))
+		}
+	}
+
+	if r.Store != nil && wasStarted {
 		go func(s d1.MatchSummary) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()

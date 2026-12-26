@@ -59,16 +59,26 @@ type PlayerMatchStat struct {
 	Won    bool
 }
 
+type SyncProfileRequest struct {
+	LocalCoins        int      `json:"local_coins"`
+	LocalOwnedWeapons []string `json:"local_owned_weapons"`
+	DefaultWeaponID   string   `json:"default_weapon_id"`
+	LegacyMerge       bool     `json:"legacy_merge"`
+}
+
 type Store interface {
-	SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error)
+	SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn, tokenHash string, expiresAt time.Time) (User, error)
 	GetUserBySession(ctx context.Context, tokenHash string) (User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	IsUsernameTaken(ctx context.Context, username, excludeUserID string) (bool, error)
 	UpdateUsername(ctx context.Context, userID, username string) (User, error)
+	SyncProfile(ctx context.Context, userID string, req SyncProfileRequest) (User, error)
 	BuyWeapon(ctx context.Context, userID, weaponID string) (User, error)
 	EquipWeapon(ctx context.Context, userID, weaponID string) (User, error)
 	ClaimReward(ctx context.Context, userID, claimID string, amount int) (int, error)
+	ClaimSoloCoins(ctx context.Context, userID, claimID string, amount int) (User, error)
 	RecordMatch(ctx context.Context, summary MatchSummary) error
+	AddOnlineLeaveStats(ctx context.Context, userID string, kills, deaths int) error
 }
 
 // --- Cloudflare D1 REST Client ---
@@ -238,9 +248,26 @@ func sanitizeUsername(raw, fallback string) string {
 	return out
 }
 
+func mergeOwned(existing, incoming []string) ([]string, bool) {
+	base := sanitizeOwned(existing)
+	seen := make(map[string]bool, len(base))
+	for _, w := range base {
+		seen[w] = true
+	}
+	changed := false
+	for _, wid := range incoming {
+		if sim.WeaponIndexByID(wid) >= 0 && !seen[wid] {
+			seen[wid] = true
+			base = append(base, wid)
+			changed = true
+		}
+	}
+	return base, changed
+}
+
 const userCols = `id, google_sub, email, username, coins, owned_weapons, default_weapon_id, total_kills, total_deaths, matches_played, wins, created_at, updated_at`
 
-func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error) {
+func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn, tokenHash string, expiresAt time.Time) (User, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE google_sub = ? LIMIT 1`, sub)
 	if err != nil {
@@ -249,6 +276,29 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 	var u User
 	if len(rows) > 0 {
 		u = scanUser(rows[0])
+		mergedOwned, ownedChanged := mergeOwned(u.OwnedWeapons, localOwned)
+		earnedAdd := localEarnedCoins
+		if earnedAdd < 0 {
+			earnedAdd = 0
+		}
+		if earnedAdd > 300 {
+			earnedAdd = 300
+		}
+		if ownedChanged || earnedAdd > 0 {
+			u.OwnedWeapons = mergedOwned
+			u.Coins += earnedAdd
+			if u.DefaultWeaponID == "smg" && localDefaultWpn != "" && contains(u.OwnedWeapons, localDefaultWpn) {
+				u.DefaultWeaponID = localDefaultWpn
+			}
+			u.UpdatedAt = now
+			ownedJSON, _ := json.Marshal(u.OwnedWeapons)
+			_, _, uErr := c.query(ctx,
+				`UPDATE users SET coins = ?, owned_weapons = ?, default_weapon_id = ?, updated_at = ? WHERE id = ?`,
+				fmt.Sprint(u.Coins), string(ownedJSON), u.DefaultWeaponID, now, u.ID)
+			if uErr != nil {
+				return User{}, uErr
+			}
+		}
 	} else {
 		coins := localCoins
 		if coins < 10 {
@@ -258,6 +308,10 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 			coins = 500
 		}
 		owned := sanitizeOwned(localOwned)
+		defWpn := "smg"
+		if localDefaultWpn != "" && contains(owned, localDefaultWpn) {
+			defWpn = localDefaultWpn
+		}
 		ownedJSON, _ := json.Marshal(owned)
 		cleanPref := strings.ToLower(strings.TrimSpace(preferredName))
 		base := sanitizeUsername(preferredName, "")
@@ -271,7 +325,7 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 			Username:        base,
 			Coins:           coins,
 			OwnedWeapons:    owned,
-			DefaultWeaponID: "smg",
+			DefaultWeaponID: defWpn,
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
@@ -288,7 +342,7 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 			}
 			_, _, iErr := c.query(ctx,
 				`INSERT INTO users (`+userCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
-				u.ID, sub, email, cand, fmt.Sprint(coins), string(ownedJSON), "smg", now, now)
+				u.ID, sub, email, cand, fmt.Sprint(coins), string(ownedJSON), defWpn, now, now)
 			if iErr == nil {
 				u.Username = cand
 				inserted = true
@@ -309,6 +363,46 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 	if err != nil {
 		return User{}, err
 	}
+	return u, nil
+}
+
+func (c *Client) SyncProfile(ctx context.Context, userID string, req SyncProfileRequest) (User, error) {
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	u := scanUser(rows[0])
+	if !req.LegacyMerge {
+		return u, nil
+	}
+	mergedOwned, changed := mergeOwned(u.OwnedWeapons, req.LocalOwnedWeapons)
+	if changed {
+		u.OwnedWeapons = mergedOwned
+	}
+	localCoins := req.LocalCoins
+	if localCoins > 500 {
+		localCoins = 500
+	}
+	if localCoins > u.Coins {
+		u.Coins = localCoins
+		changed = true
+	}
+	if u.DefaultWeaponID == "smg" && req.DefaultWeaponID != "" && req.DefaultWeaponID != "smg" && contains(u.OwnedWeapons, req.DefaultWeaponID) {
+		u.DefaultWeaponID = req.DefaultWeaponID
+		changed = true
+	}
+	if !changed {
+		return u, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	ownedJSON, _ := json.Marshal(u.OwnedWeapons)
+	_, _, err = c.query(ctx,
+		`UPDATE users SET coins = ?, owned_weapons = ?, default_weapon_id = ?, updated_at = ? WHERE id = ?`,
+		fmt.Sprint(u.Coins), string(ownedJSON), u.DefaultWeaponID, now, userID)
+	if err != nil {
+		return User{}, err
+	}
+	u.UpdatedAt = now
 	return u, nil
 }
 
@@ -417,7 +511,7 @@ func (c *Client) EquipWeapon(ctx context.Context, userID, weaponID string) (User
 func (c *Client) ClaimReward(ctx context.Context, userID, claimID string, amount int) (int, error) {
 	now := time.Now().UTC()
 	cutoff := now.Add(-12 * time.Second).Format(time.RFC3339)
-	rows, _, err := c.query(ctx, `SELECT created_at FROM reward_claims WHERE user_id = ? AND created_at > ? LIMIT 1`, userID, cutoff)
+	rows, _, err := c.query(ctx, `SELECT created_at FROM reward_claims WHERE user_id = ? AND claim_id NOT LIKE 'solo_%' AND created_at > ? LIMIT 1`, userID, cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -443,6 +537,67 @@ func (c *Client) ClaimReward(ctx context.Context, userID, claimID string, amount
 		return 0, err
 	}
 	return asInt(cRows[0][0]), nil
+}
+
+func (c *Client) ClaimSoloCoins(ctx context.Context, userID, claimID string, amount int) (User, error) {
+	if !strings.HasPrefix(claimID, "solo_") {
+		claimID = "solo_" + claimID
+	}
+	if amount < 1 {
+		return User{}, errors.New("amount must be positive")
+	}
+	if amount > 60 {
+		amount = 60
+	}
+	now := time.Now().UTC()
+	cutoff := now.Add(-3 * time.Second).Format(time.RFC3339)
+	rows, _, err := c.query(ctx, `SELECT created_at FROM reward_claims WHERE user_id = ? AND claim_id LIKE 'solo_%' AND created_at > ? LIMIT 1`, userID, cutoff)
+	if err != nil {
+		return User{}, err
+	}
+	if len(rows) > 0 {
+		return User{}, ErrRateLimited
+	}
+	nowStr := now.Format(time.RFC3339)
+	_, _, err = c.query(ctx,
+		`INSERT INTO reward_claims (claim_id, user_id, coins, created_at) VALUES (?, ?, ?, ?)`,
+		claimID, userID, fmt.Sprint(amount), nowStr)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			uRows, _, _ := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+			if len(uRows) > 0 {
+				return scanUser(uRows[0]), ErrDupClaim
+			}
+			return User{}, ErrDupClaim
+		}
+		return User{}, err
+	}
+	_, _, err = c.query(ctx, `UPDATE users SET coins = coins + ?, updated_at = ? WHERE id = ?`, fmt.Sprint(amount), nowStr, userID)
+	if err != nil {
+		return User{}, err
+	}
+	uRows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(uRows) == 0 {
+		return User{}, ErrNotFound
+	}
+	return scanUser(uRows[0]), nil
+}
+
+func (c *Client) AddOnlineLeaveStats(ctx context.Context, userID string, kills, deaths int) error {
+	if userID == "" || (kills <= 0 && deaths <= 0) {
+		return nil
+	}
+	if kills < 0 {
+		kills = 0
+	}
+	if deaths < 0 {
+		deaths = 0
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _, err := c.query(ctx,
+		`UPDATE users SET coins = coins + ?, total_kills = total_kills + ?, total_deaths = total_deaths + ?, updated_at = ? WHERE id = ?`,
+		fmt.Sprint(kills), fmt.Sprint(kills), fmt.Sprint(deaths), now, userID)
+	return err
 }
 
 func (c *Client) RecordMatch(ctx context.Context, summary MatchSummary) error {
@@ -474,33 +629,52 @@ func (c *Client) RecordMatch(ctx context.Context, summary MatchSummary) error {
 // --- In-Memory Store (local dev & unit tests when D1 env vars are unset) ---
 
 type MemoryStore struct {
-	mu       sync.Mutex
-	users    map[string]User // id -> User
-	bySub    map[string]string
-	sessions map[string]struct {
+	mu            sync.Mutex
+	users         map[string]User // id -> User
+	bySub         map[string]string
+	sessions      map[string]struct {
 		userID string
 		exp    time.Time
 	}
-	claims   map[string]bool
-	lastClaim map[string]time.Time
+	claims        map[string]bool
+	lastClaim     map[string]time.Time
+	lastSoloClaim map[string]time.Time
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		users:     make(map[string]User),
-		bySub:     make(map[string]string),
-		sessions:  make(map[string]struct{ userID string; exp time.Time }),
-		claims:    make(map[string]bool),
-		lastClaim: make(map[string]time.Time),
+		users:         make(map[string]User),
+		bySub:         make(map[string]string),
+		sessions:      make(map[string]struct{ userID string; exp time.Time }),
+		claims:        make(map[string]bool),
+		lastClaim:     make(map[string]time.Time),
+		lastSoloClaim: make(map[string]time.Time),
 	}
 }
 
-func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName string, localCoins int, localOwned []string, tokenHash string, expiresAt time.Time) (User, error) {
+func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn, tokenHash string, expiresAt time.Time) (User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	if uid, ok := m.bySub[sub]; ok {
 		u := m.users[uid]
+		mergedOwned, ownedChanged := mergeOwned(u.OwnedWeapons, localOwned)
+		earnedAdd := localEarnedCoins
+		if earnedAdd < 0 {
+			earnedAdd = 0
+		}
+		if earnedAdd > 300 {
+			earnedAdd = 300
+		}
+		if ownedChanged || earnedAdd > 0 {
+			u.OwnedWeapons = mergedOwned
+			u.Coins += earnedAdd
+			if u.DefaultWeaponID == "smg" && localDefaultWpn != "" && contains(u.OwnedWeapons, localDefaultWpn) {
+				u.DefaultWeaponID = localDefaultWpn
+			}
+			u.UpdatedAt = now
+			m.users[uid] = u
+		}
 		m.sessions[tokenHash] = struct {
 			userID string
 			exp    time.Time
@@ -525,14 +699,19 @@ func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName 
 		}
 		name = name + "_" + uuid.NewString()[:3]
 	}
+	owned := sanitizeOwned(localOwned)
+	defWpn := "smg"
+	if localDefaultWpn != "" && contains(owned, localDefaultWpn) {
+		defWpn = localDefaultWpn
+	}
 	u := User{
 		ID:              uuid.NewString(),
 		GoogleSub:       sub,
 		Email:           email,
 		Username:        name,
 		Coins:           coins,
-		OwnedWeapons:    sanitizeOwned(localOwned),
-		DefaultWeaponID: "smg",
+		OwnedWeapons:    owned,
+		DefaultWeaponID: defWpn,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
@@ -542,6 +721,39 @@ func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName 
 		userID string
 		exp    time.Time
 	}{u.ID, expiresAt}
+	return u, nil
+}
+
+func (m *MemoryStore) SyncProfile(_ context.Context, userID string, req SyncProfileRequest) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if !req.LegacyMerge {
+		return u, nil
+	}
+	mergedOwned, changed := mergeOwned(u.OwnedWeapons, req.LocalOwnedWeapons)
+	if changed {
+		u.OwnedWeapons = mergedOwned
+	}
+	localCoins := req.LocalCoins
+	if localCoins > 500 {
+		localCoins = 500
+	}
+	if localCoins > u.Coins {
+		u.Coins = localCoins
+		changed = true
+	}
+	if u.DefaultWeaponID == "smg" && req.DefaultWeaponID != "" && req.DefaultWeaponID != "smg" && contains(u.OwnedWeapons, req.DefaultWeaponID) {
+		u.DefaultWeaponID = req.DefaultWeaponID
+		changed = true
+	}
+	if changed {
+		u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		m.users[userID] = u
+	}
 	return u, nil
 }
 
@@ -659,6 +871,36 @@ func (m *MemoryStore) ClaimReward(_ context.Context, userID, claimID string, amo
 	return u.Coins, nil
 }
 
+func (m *MemoryStore) ClaimSoloCoins(_ context.Context, userID, claimID string, amount int) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !strings.HasPrefix(claimID, "solo_") {
+		claimID = "solo_" + claimID
+	}
+	if amount < 1 {
+		return User{}, errors.New("amount must be positive")
+	}
+	if amount > 60 {
+		amount = 60
+	}
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if m.claims[claimID] {
+		return u, ErrDupClaim
+	}
+	if last, ok := m.lastSoloClaim[userID]; ok && time.Since(last) < 3*time.Second {
+		return User{}, ErrRateLimited
+	}
+	m.claims[claimID] = true
+	m.lastSoloClaim[userID] = time.Now()
+	u.Coins += amount
+	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.users[userID] = u
+	return u, nil
+}
+
 func (m *MemoryStore) RecordMatch(_ context.Context, summary MatchSummary) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -676,6 +918,26 @@ func (m *MemoryStore) RecordMatch(_ context.Context, summary MatchSummary) error
 			}
 			m.users[p.UserID] = u
 		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) AddOnlineLeaveStats(_ context.Context, userID string, kills, deaths int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if userID == "" || (kills <= 0 && deaths <= 0) {
+		return nil
+	}
+	if u, ok := m.users[userID]; ok {
+		if kills > 0 {
+			u.Coins += kills
+			u.TotalKills += kills
+		}
+		if deaths > 0 {
+			u.TotalDeaths += deaths
+		}
+		u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		m.users[userID] = u
 	}
 	return nil
 }

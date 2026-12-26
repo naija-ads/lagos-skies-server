@@ -90,4 +90,85 @@ func TestGoogleAuthUsernameAndArmoryFlow(t *testing.T) {
 	if rew.Coins != 22 {
 		t.Fatalf("expected 22 coins, got %d", rew.Coins)
 	}
+
+	// 5. Claim solo coins (+15 -> 37) and verify idempotent replay + no interference with rewarded ads
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/wallet/solo", bytes.NewBufferString(`{"claim_id":"solo_m1","coins":15}`))
+	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	rec = httptest.NewRecorder()
+	h.ClaimSoloCoins(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("claim solo coins failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var soloResp struct {
+		Coins int     `json:"coins"`
+		User  d1.User `json:"user"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &soloResp)
+	if soloResp.Coins != 37 || soloResp.User.Coins != 37 {
+		t.Fatalf("expected 37 coins after solo sync, got %+v", soloResp)
+	}
+	// Duplicate solo claim must NOT double-credit
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/wallet/solo", bytes.NewBufferString(`{"claim_id":"solo_m1","coins":15}`))
+	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	rec = httptest.NewRecorder()
+	h.ClaimSoloCoins(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("duplicate solo claim should return 200, got %d", rec.Code)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &soloResp)
+	if soloResp.Coins != 37 {
+		t.Fatalf("duplicate solo claim double-credited: got %d", soloResp.Coins)
+	}
+
+	// 6. Second device (fresh browser with default 10 coins, 0 earned) signs in -> gets exact cloud 37 coins & ["smg","pistol"]
+	body2 := `{"id_token":"good-tok","local_coins":10,"local_earned_coins":0,"local_owned_weapons":["smg"]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/google", bytes.NewBufferString(body2))
+	rec = httptest.NewRecorder()
+	h.GoogleSignIn(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second device signin failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp2 struct {
+		Token string  `json:"token"`
+		User  d1.User `json:"user"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp2)
+	if resp2.User.Coins != 37 || len(resp2.User.OwnedWeapons) != 2 {
+		t.Fatalf("second device did not receive cloud state: %+v", resp2.User)
+	}
+
+	// 7. Device 2 buys shotgun (25 coins -> 12 left), Device 1 refreshes /api/v1/auth/me and sees shotgun + 12 coins!
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/armory/buy", bytes.NewBufferString(`{"weapon_id":"shotgun"}`))
+	req.Header.Set("Authorization", "Bearer "+resp2.Token)
+	rec = httptest.NewRecorder()
+	h.BuyWeapon(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("device 2 buy shotgun failed: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	rec = httptest.NewRecorder()
+	h.Me(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("device 1 /auth/me failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var meResp struct{ User d1.User `json:"user"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &meResp)
+	if meResp.User.Coins != 12 || len(meResp.User.OwnedWeapons) != 3 {
+		t.Fatalf("device 1 did not sync shotgun/coins via /auth/me: %+v", meResp.User)
+	}
+
+	// 8. Legacy pre-sync device merges unsynced local weapon + higher coins via /api/v1/profile/sync
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/profile/sync", bytes.NewBufferString(`{"legacy_merge":true,"local_coins":60,"local_owned_weapons":["smg","rifle"],"default_weapon_id":"rifle"}`))
+	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	rec = httptest.NewRecorder()
+	h.SyncProfile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var syncResp struct{ User d1.User `json:"user"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &syncResp)
+	if syncResp.User.Coins != 60 || len(syncResp.User.OwnedWeapons) != 4 || syncResp.User.DefaultWeaponID != "rifle" {
+		t.Fatalf("unexpected legacy sync result: %+v", syncResp.User)
+	}
 }

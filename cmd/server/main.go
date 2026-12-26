@@ -82,12 +82,14 @@ func main() {
 	adminToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 
 	var store d1.Store
+	storeKind := "memory"
 	if os.Getenv("D1_ACCOUNT_ID") != "" && os.Getenv("D1_DATABASE_ID") != "" && os.Getenv("D1_API_TOKEN") != "" {
 		d1Client, err := d1.NewD1Store(os.Getenv("D1_ACCOUNT_ID"), os.Getenv("D1_DATABASE_ID"), os.Getenv("D1_API_TOKEN"))
 		if err != nil {
 			log.Fatalf("init D1 store: %v", err)
 		}
 		store = d1Client
+		storeKind = "d1"
 		log.Printf("[server] Cloudflare D1 store enabled")
 	} else {
 		store = d1.NewMemoryStore()
@@ -114,7 +116,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "lagos-skies-server"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "lagos-skies-server", "store": storeKind})
 	})
 	mux.HandleFunc("/api/v1/rooms", wsSrv.HandleRooms)
 	mux.HandleFunc("/ws/lobby", wsSrv.ServeLobbyWS)
@@ -132,9 +134,11 @@ func main() {
 	mux.HandleFunc("/api/v1/auth/logout", authHandler.Logout)
 	mux.HandleFunc("/api/v1/profile/username", authHandler.UpdateUsername)
 	mux.HandleFunc("/api/v1/profile/check-username", authHandler.CheckUsername)
+	mux.HandleFunc("/api/v1/profile/sync", authHandler.SyncProfile)
 	mux.HandleFunc("/api/v1/armory/buy", authHandler.BuyWeapon)
 	mux.HandleFunc("/api/v1/armory/equip", authHandler.EquipWeapon)
 	mux.HandleFunc("/api/v1/wallet/reward", authHandler.ClaimReward)
+	mux.HandleFunc("/api/v1/wallet/solo", authHandler.ClaimSoloCoins)
 	mux.HandleFunc("/ws", wsSrv.ServeWS)
 
 	srv := &http.Server{

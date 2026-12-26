@@ -1,8 +1,10 @@
 package room
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/naija-ads/lagos-skies-server/internal/d1"
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
@@ -386,5 +388,83 @@ func TestPlayAgainShowsOnlyOptedInPlayers(t *testing.T) {
 			t.Fatalf("leaving postMatch player Charlie should NOT emit OpSPlayerLeave to active match")
 		}
 	default:
+	}
+}
+
+func TestFinishMatchRecordsCoinsAndStatsInStore(t *testing.T) {
+	arena := sim.NewLagosArena()
+	tracker := metrics.NewTracker(1800)
+	defer tracker.Stop()
+	store := d1.NewMemoryStore()
+
+	uA, err := store.SignInGoogle(context.Background(), "sub-rec-a", "a@lagos.dev", "AlphaRec", 10, 0, []string{"smg"}, "smg", "tok-a", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("seed A: %v", err)
+	}
+	uB, err := store.SignInGoogle(context.Background(), "sub-rec-b", "b@lagos.dev", "BravoRec", 10, 0, []string{"smg"}, "smg", "tok-b", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("seed B: %v", err)
+	}
+
+	r := New(Config{
+		Code:       "REC01",
+		Name:       "RecordMatch Regression",
+		Mode:       protocol.ModeFFA,
+		TimeMin:    3,
+		KillLimit:  1,
+		MaxPlayers: 4,
+	}, arena, store, tracker, nil)
+	defer r.Stop()
+
+	boxA := make(chan []byte, 64)
+	cA := &Client{SendFn: func(d []byte) bool { cp := append([]byte(nil), d...); boxA <- cp; return true }}
+	cB := &Client{SendFn: func([]byte) bool { return true }}
+	if err := r.TryJoin(cA, uA.Username, uA.ID); err != 0 {
+		t.Fatalf("join A: %d", err)
+	}
+	if err := r.TryJoin(cB, uB.Username, uB.ID); err != 0 {
+		t.Fatalf("join B: %d", err)
+	}
+	// Wait until match enters PhasePlaying
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case pkt := <-boxA:
+			if len(pkt) >= 2 && pkt[0] == protocol.OpSPhaseChange && pkt[1] == protocol.PhasePlaying {
+				goto playing
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for PhasePlaying")
+		}
+	}
+playing:
+	r.ForwardPacket(cA, []byte{protocol.OpCHit, cB.Slot, 120, 0, 0, 0})
+	// Wait for OpSMatchOver
+	for {
+		select {
+		case pkt := <-boxA:
+			if len(pkt) > 0 && pkt[0] == protocol.OpSMatchOver {
+				goto over
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for OpSMatchOver")
+		}
+	}
+over:
+	// Async RecordMatch goroutine should credit Alpha with +1 coin, +1 kill, +1 win
+	var gotA d1.User
+	for i := 0; i < 40; i++ {
+		gotA, _ = store.GetUserBySession(context.Background(), "tok-a")
+		if gotA.Coins == 11 && gotA.Wins == 1 && gotA.TotalKills == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if gotA.Coins != 11 || gotA.Wins != 1 || gotA.TotalKills != 1 || gotA.MatchesPlayed != 1 {
+		t.Fatalf("RecordMatch did not persist online match coins/stats: got %+v", gotA)
+	}
+	gotB, _ := store.GetUserBySession(context.Background(), "tok-b")
+	if gotB.TotalDeaths != 1 || gotB.MatchesPlayed != 1 {
+		t.Fatalf("RecordMatch did not persist loser stats: got %+v", gotB)
 	}
 }

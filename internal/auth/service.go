@@ -138,7 +138,9 @@ func (h *Handler) GoogleSignIn(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		IDToken           string   `json:"id_token"`
 		LocalCoins        int      `json:"local_coins"`
+		LocalEarnedCoins  int      `json:"local_earned_coins"`
 		LocalOwnedWeapons []string `json:"local_owned_weapons"`
+		DefaultWeaponID   string   `json:"default_weapon_id"`
 		PreferredUsername string   `json:"preferred_username"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&body); err != nil {
@@ -156,7 +158,7 @@ func (h *Handler) GoogleSignIn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session_error"})
 		return
 	}
-	user, err := h.Store.SignInGoogle(r.Context(), id.Subject, id.Email, preferred, body.LocalCoins, body.LocalOwnedWeapons, hashHex, time.Now().Add(SessionTTL))
+	user, err := h.Store.SignInGoogle(r.Context(), id.Subject, id.Email, preferred, body.LocalCoins, body.LocalEarnedCoins, body.LocalOwnedWeapons, strings.TrimSpace(body.DefaultWeaponID), hashHex, time.Now().Add(SessionTTL))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -351,4 +353,65 @@ func (h *Handler) ClaimReward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"coins": coins, "bonus": RewardCoinBonus})
+}
+
+func (h *Handler) SyncProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		return
+	}
+	user, err := h.AuthenticateToken(r.Context(), bearerToken(r))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var req d1.SyncProfileRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	req.DefaultWeaponID = strings.TrimSpace(req.DefaultWeaponID)
+	updated, err := h.Store.SyncProfile(r.Context(), user.ID, req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":              updated,
+		"needs_custom_name": NeedsCustomUsername(updated.Username),
+	})
+}
+
+func (h *Handler) ClaimSoloCoins(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		return
+	}
+	user, err := h.AuthenticateToken(r.Context(), bearerToken(r))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		ClaimID string `json:"claim_id"`
+		Coins   int    `json:"coins"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.ClaimID) == "" || body.Coins <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "claim_id and positive coins required"})
+		return
+	}
+	updated, err := h.Store.ClaimSoloCoins(r.Context(), user.ID, strings.TrimSpace(body.ClaimID), body.Coins)
+	if errors.Is(err, d1.ErrDupClaim) {
+		writeJSON(w, http.StatusOK, map[string]any{"user": updated, "coins": updated.Coins, "duplicate": true})
+		return
+	}
+	if errors.Is(err, d1.ErrRateLimited) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Please wait before syncing again"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated, "coins": updated.Coins, "credited": body.Coins})
 }

@@ -39,7 +39,7 @@ func TestServeVoiceWSSignalingAndSpeakingState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("token gen: %v", err)
 		}
-		if _, err := store.SignInGoogle(context.Background(), sub, email, uname, 10, []string{"smg"}, hash, time.Now().Add(time.Hour)); err != nil {
+		if _, err := store.SignInGoogle(context.Background(), sub, email, uname, 10, 0, []string{"smg"}, "smg", hash, time.Now().Add(time.Hour)); err != nil {
 			t.Fatalf("seed user: %v", err)
 		}
 		return tok
