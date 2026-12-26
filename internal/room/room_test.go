@@ -468,3 +468,105 @@ over:
 		t.Fatalf("RecordMatch did not persist loser stats: got %+v", gotB)
 	}
 }
+
+func TestRejoinSameUserEvictsGhostInstance(t *testing.T) {
+	arena := sim.NewLagosArena()
+	tracker := metrics.NewTracker(1800)
+	defer tracker.Stop()
+	store := d1.NewMemoryStore()
+
+	r := New(Config{
+		Code:       "GHST1",
+		Name:       "Ghost Evict",
+		Mode:       protocol.ModeFFA,
+		TimeMin:    3,
+		MaxPlayers: 2,
+	}, arena, store, tracker, nil)
+	defer r.Stop()
+
+	boxA1 := make(chan []byte, 32)
+	boxA2 := make(chan []byte, 32)
+	boxB := make(chan []byte, 32)
+	var oldClosed atomic.Bool
+
+	cA1 := &Client{
+		weaponMask: 0x01,
+		SendFn:     func(d []byte) bool { boxA1 <- append([]byte(nil), d...); return true },
+		CloseFn:    func() { oldClosed.Store(true) },
+	}
+	cB := &Client{
+		weaponMask: 0x01,
+		SendFn:     func(d []byte) bool { boxB <- append([]byte(nil), d...); return true },
+	}
+	cA2 := &Client{
+		weaponMask: 0x01,
+		SendFn:     func(d []byte) bool { boxA2 <- append([]byte(nil), d...); return true },
+	}
+
+	if err := r.TryJoin(cA1, "Alpha", "user-alpha"); err != 0 {
+		t.Fatalf("join cA1 failed: %d", err)
+	}
+	if err := r.TryJoin(cB, "Bravo", "user-bravo"); err != 0 {
+		t.Fatalf("join cB failed: %d", err)
+	}
+	// Drain B's initial packets
+	for len(boxB) > 0 {
+		<-boxB
+	}
+
+	// Room is full (2/2), and cA1 never cleanly disconnected.
+	// Rejoining as user-alpha must evict cA1 first instead of returning RoomFull or showing a ghost.
+	if err := r.TryJoin(cA2, "Alpha", "user-alpha"); err != 0 {
+		t.Fatalf("rejoin cA2 failed: %d", err)
+	}
+
+	// Wait briefly for async CloseFn goroutine
+	for i := 0; i < 40 && !oldClosed.Load(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !oldClosed.Load() {
+		t.Fatalf("expected stale client cA1 CloseFn to be called on rejoin")
+	}
+
+	// cA2's OpSRoomJoined must contain [Alpha, Bravo] once each (no ghost duplicate of Alpha!)
+	joinedPkt := <-boxA2
+	_, names := parseRoomJoinedPlayers(t, joinedPkt)
+	if len(names) != 2 {
+		t.Fatalf("expected exactly 2 players in rejoined roster (no ghost), got %v", names)
+	}
+	alphaCount := 0
+	for _, n := range names {
+		if n == "Alpha" {
+			alphaCount++
+		}
+	}
+	if alphaCount != 1 {
+		t.Fatalf("expected exactly 1 Alpha in roster, got %v", names)
+	}
+	if inf := r.GetInfo(); inf.Players != 2 {
+		t.Fatalf("expected players=2, got %+v", inf)
+	}
+
+	// Bravo must have received OpSPlayerLeave for cA1 followed by OpSPlayerJoin for cA2
+	sawLeave := false
+	sawJoin := false
+	for len(boxB) > 0 {
+		pkt := <-boxB
+		if pkt[0] == protocol.OpSPlayerLeave && pkt[1] == cA1.Slot {
+			sawLeave = true
+		}
+		if pkt[0] == protocol.OpSPlayerJoin && sawLeave {
+			sawJoin = true
+		}
+	}
+	if !sawLeave || !sawJoin {
+		t.Fatalf("expected Bravo to observe OpSPlayerLeave then OpSPlayerJoin (leave=%v join=%v)", sawLeave, sawJoin)
+	}
+
+	// Late Leave(cA1) from closing old goroutine must be a safe no-op and NOT remove cA2!
+	r.Leave(cA1)
+	time.Sleep(40 * time.Millisecond)
+	if inf := r.GetInfo(); inf.Players != 2 {
+		t.Fatalf("late Leave(cA1) should not evict cA2; got %+v", inf)
+	}
+}

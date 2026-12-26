@@ -16,6 +16,7 @@ import (
 	"github.com/naija-ads/lagos-skies-server/internal/matchmaker"
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
 	"github.com/naija-ads/lagos-skies-server/internal/protocol"
+	"github.com/naija-ads/lagos-skies-server/internal/room"
 	"github.com/naija-ads/lagos-skies-server/internal/sim"
 )
 
@@ -249,5 +250,119 @@ func TestCreateRoomHTTPAndLobbyWSSpectateFlow(t *testing.T) {
 	}
 	if !strings.Contains(string(pushSpecRaw), `"spectators":1`) {
 		t.Fatalf("expected spectators:1 in lobby push, got %s", string(pushSpecRaw))
+	}
+}
+
+func TestRejoinGameWSEvictsOldGameAndVoicePeer(t *testing.T) {
+	store := d1.NewMemoryStore()
+	authHandler := &auth.Handler{Store: store}
+	arena := sim.NewLagosArena()
+	tracker := metrics.NewTracker(1800)
+	defer tracker.Stop()
+	mm := matchmaker.NewManager(arena, store, tracker, 10, 40)
+	defer mm.StopAll()
+	wsSrv := NewServer(mm, authHandler, tracker, []string{"*"})
+	defer wsSrv.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/rooms", wsSrv.HandleRooms)
+	mux.HandleFunc("/ws", wsSrv.ServeWS)
+	mux.HandleFunc("/ws/voice", wsSrv.ServeVoiceWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	seedUser := func(sub, email, uname string) string {
+		tok, hash, err := auth.NewSessionToken()
+		if err != nil {
+			t.Fatalf("token gen: %v", err)
+		}
+		if _, err := store.SignInGoogle(context.Background(), sub, email, uname, 10, 0, []string{"smg"}, "smg", []string{"starter"}, "starter", hash, time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("seed user: %v", err)
+		}
+		return tok
+	}
+	tokA := seedUser("ws-ev-a", "wsa@lagos.dev", "AlphaWS")
+	tokB := seedUser("ws-ev-b", "wsb@lagos.dev", "BravoWS")
+
+	info, errCode := mm.CreateRoomOnly(room.Config{Name: "Rejoin Room", Mode: protocol.ModeFFA, TimeMin: 3, MaxPlayers: 2})
+	if errCode != 0 {
+		t.Fatalf("CreateRoomOnly failed: %d", errCode)
+	}
+
+	gameURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	voiceURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/voice"
+
+	dialGame := func(tok string) *websocket.Conn {
+		c, _, err := websocket.DefaultDialer.Dial(gameURL, nil)
+		if err != nil {
+			t.Fatalf("dial game: %v", err)
+		}
+		if err := c.WriteMessage(websocket.BinaryMessage, buildJoinFrame(protocol.JoinActionJoinCode, protocol.ModeFFA, info.Code, "", "Ignored", tok)); err != nil {
+			t.Fatalf("send join: %v", err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, msg, err := c.ReadMessage()
+		if err != nil || len(msg) == 0 || msg[0] != protocol.OpSRoomJoined {
+			t.Fatalf("expected OpSRoomJoined, got err=%v msg=%v", err, msg)
+		}
+		return c
+	}
+
+	readVoiceJSON := func(c *websocket.Conn) map[string]any {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, raw, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("voice read failed: %v", err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("voice json: %v", err)
+		}
+		return out
+	}
+
+	gameA1 := dialGame(tokA)
+	defer gameA1.Close()
+	gameB := dialGame(tokB)
+	defer gameB.Close()
+
+	voiceA1, _, err := websocket.DefaultDialer.Dial(voiceURL, nil)
+	if err != nil {
+		t.Fatalf("dial voiceA1: %v", err)
+	}
+	defer voiceA1.Close()
+	_ = voiceA1.WriteJSON(map[string]any{"type": "join", "room": info.Code, "token": tokA, "slot": 0})
+	welA1 := readVoiceJSON(voiceA1)
+	idA1, _ := welA1["self_id"].(string)
+
+	voiceB, _, err := websocket.DefaultDialer.Dial(voiceURL, nil)
+	if err != nil {
+		t.Fatalf("dial voiceB: %v", err)
+	}
+	defer voiceB.Close()
+	_ = voiceB.WriteJSON(map[string]any{"type": "join", "room": info.Code, "token": tokB, "slot": 1})
+	_ = readVoiceJSON(voiceB)
+	_ = readVoiceJSON(voiceA1) // peer_joined B
+
+	// Alpha cancels tab (stale sockets never closed) and reconnects on gameA2
+	gameA2 := dialGame(tokA)
+	defer gameA2.Close()
+
+	// Bravo's voice socket immediately receives peer_left for Alpha's stale voice peer!
+	leftEvt := readVoiceJSON(voiceB)
+	if leftEvt["type"] != "peer_left" || leftEvt["id"] != idA1 {
+		t.Fatalf("expected voiceB to get peer_left(%s) when gameA2 rejoined, got %v", idA1, leftEvt)
+	}
+
+	// Both old sockets (gameA1 & voiceA1) must be closed by server
+	_ = voiceA1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := voiceA1.ReadMessage(); err == nil {
+		t.Fatalf("expected stale voiceA1 to be closed")
+	}
+	_ = gameA1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		if _, _, err := gameA1.ReadMessage(); err != nil {
+			break
+		}
 	}
 }

@@ -33,11 +33,19 @@ type voicePeerInfo struct {
 }
 
 type voiceClient struct {
-	info   voicePeerInfo
-	room   string
-	sendCh chan []byte
-	doneCh chan struct{}
-	once   sync.Once
+	info      voicePeerInfo
+	room      string
+	sendCh    chan []byte
+	doneCh    chan struct{}
+	once      sync.Once
+	closeConn func()
+}
+
+type voiceEviction struct {
+	room       string
+	peerID     string
+	oldClient  *voiceClient
+	recipients []*voiceClient
 }
 
 func (vc *voiceClient) closeDone() {
@@ -77,23 +85,71 @@ func (h *voiceHub) nextID(userID string) string {
 	return fmt.Sprintf("%s-%d", userID, n)
 }
 
-func (h *voiceHub) join(roomCode string, vc *voiceClient) ([]voicePeerInfo, bool) {
+func (h *voiceHub) evictUserLocked(userID, exceptPeerID string) []voiceEviction {
+	if userID == "" {
+		return nil
+	}
+	var evictions []voiceEviction
+	for roomCode, peers := range h.rooms {
+		var removed []*voiceClient
+		for id, p := range peers {
+			if p.info.UserID == userID && id != exceptPeerID {
+				removed = append(removed, p)
+			}
+		}
+		if len(removed) == 0 {
+			continue
+		}
+		for _, old := range removed {
+			delete(peers, old.info.ID)
+		}
+		var recipients []*voiceClient
+		if len(peers) == 0 {
+			delete(h.rooms, roomCode)
+		} else {
+			recipients = make([]*voiceClient, 0, len(peers))
+			for id, p := range peers {
+				if id != exceptPeerID {
+					recipients = append(recipients, p)
+				}
+			}
+		}
+		for _, old := range removed {
+			evictions = append(evictions, voiceEviction{
+				room:       roomCode,
+				peerID:     old.info.ID,
+				oldClient:  old,
+				recipients: recipients,
+			})
+		}
+	}
+	return evictions
+}
+
+func (h *voiceHub) evictUser(userID, exceptPeerID string) []voiceEviction {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.evictUserLocked(userID, exceptPeerID)
+}
+
+func (h *voiceHub) join(roomCode string, vc *voiceClient) ([]voicePeerInfo, []voiceEviction, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	evictions := h.evictUserLocked(vc.info.UserID, vc.info.ID)
 	peers := h.rooms[roomCode]
 	if peers == nil {
 		peers = make(map[string]*voiceClient)
 		h.rooms[roomCode] = peers
 	}
 	if len(peers) >= MaxVoicePeersPerRoom {
-		return nil, false
+		return nil, evictions, false
 	}
 	existing := make([]voicePeerInfo, 0, len(peers))
 	for _, other := range peers {
 		existing = append(existing, other.info)
 	}
 	peers[vc.info.ID] = vc
-	return existing, true
+	return existing, evictions, true
 }
 
 func (h *voiceHub) leave(roomCode, peerID string) []*voiceClient {
@@ -212,6 +268,36 @@ func sanitizeRoomCode(code string) string {
 	return b.String()
 }
 
+func (s *Server) notifyVoiceEvictions(evictions []voiceEviction) {
+	for _, ev := range evictions {
+		if len(ev.recipients) > 0 {
+			b, err := json.Marshal(map[string]any{
+				"type": "peer_left",
+				"id":   ev.peerID,
+			})
+			if err == nil {
+				for _, rec := range ev.recipients {
+					rec.send(b)
+				}
+			}
+		}
+		if ev.oldClient != nil {
+			ev.oldClient.closeDone()
+			if ev.oldClient.closeConn != nil {
+				go ev.oldClient.closeConn()
+			}
+		}
+	}
+}
+
+func (s *Server) evictVoiceUser(userID string) {
+	if s.voice == nil || userID == "" {
+		return
+	}
+	evictions := s.voice.evictUser(userID, "")
+	s.notifyVoiceEvictions(evictions)
+}
+
 // ServeVoiceWS provides lightweight authenticated WebRTC signaling + speaking-state
 // relay scoped to a game room (/ws/voice). All voice audio flows peer-to-peer via WebRTC.
 func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
@@ -248,11 +334,14 @@ func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
 	vc := &voiceClient{
 		sendCh: make(chan []byte, 48),
 		doneCh: make(chan struct{}),
+		closeConn: func() {
+			_ = conn.Close()
+		},
 	}
 	defer vc.closeDone()
 
 	go func() {
-		pingTicker := time.NewTicker(25 * time.Second)
+		pingTicker := time.NewTicker(PingInterval)
 		defer pingTicker.Stop()
 		for {
 			select {
@@ -400,7 +489,8 @@ func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
 				Channel:   sanitizeVoiceChannel(msg.Channel),
 			}
 
-			existing, ok := s.voice.join(roomCode, vc)
+			existing, evictions, ok := s.voice.join(roomCode, vc)
+			s.notifyVoiceEvictions(evictions)
 			if !ok {
 				sendJSON(vc, map[string]any{"type": "error", "message": "Voice room is full"})
 				continue

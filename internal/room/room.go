@@ -58,7 +58,9 @@ type Info struct {
 type Client struct {
 	Slot        uint8
 	IsSpectator bool
+	UserID      string
 	SendFn      func(data []byte) bool
+	CloseFn     func()
 	rttMs       atomic.Int64
 	overcharge  bool
 	weaponMask  uint8
@@ -72,6 +74,7 @@ const (
 	cmdSpectate
 	cmdLeave
 	cmdPacket
+	cmdEvictUser
 )
 
 type roomCmd struct {
@@ -81,6 +84,7 @@ type roomCmd struct {
 	userID     string
 	payload    []byte
 	replyErrCh chan uint8
+	doneCh     chan struct{}
 }
 
 type Room struct {
@@ -213,6 +217,25 @@ func (r *Room) Leave(c *Client) {
 	}
 }
 
+// EvictUser synchronously removes any stale active, spectator, or post-match seat belonging
+// to userID (other than keep) and closes the old connection so a rejoining player never sees
+// their previous instance.
+func (r *Room) EvictUser(userID string, keep *Client) {
+	if userID == "" {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case r.cmds <- roomCmd{kind: cmdEvictUser, client: keep, userID: userID, doneCh: done}:
+		select {
+		case <-done:
+		case <-r.stopCh:
+		case <-time.After(1 * time.Second):
+		}
+	case <-r.stopCh:
+	}
+}
+
 func (r *Room) ForwardPacket(c *Client, payload []byte) {
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
@@ -309,7 +332,39 @@ func (r *Room) resetForNextMatch() {
 	}
 }
 
+func (r *Room) evictUserLocked(userID string, keep *Client) {
+	if userID == "" {
+		return
+	}
+	var evicted []*Client
+	for i := range r.players {
+		if r.players[i].Active && r.players[i].UserID == userID && r.clients[i] != nil && r.clients[i] != keep {
+			evicted = append(evicted, r.clients[i])
+		}
+	}
+	for sc := range r.spectators {
+		if sc != nil && sc != keep && sc.UserID == userID {
+			evicted = append(evicted, sc)
+		}
+	}
+	for pc, seat := range r.postMatch {
+		if pc != nil && pc != keep && (seat.UserID == userID || pc.UserID == userID) {
+			evicted = append(evicted, pc)
+		}
+	}
+	for _, old := range evicted {
+		r.removeClient(old)
+		if old.CloseFn != nil {
+			go old.CloseFn()
+		}
+	}
+}
+
 func (r *Room) admitActivePlayer(c *Client, name, userID string) uint8 {
+	if userID != "" {
+		c.UserID = userID
+		r.evictUserLocked(userID, c)
+	}
 	if r.phase == protocol.PhaseMatchOver {
 		r.resetForNextMatch()
 	}
@@ -379,6 +434,10 @@ func (r *Room) handleCmd(cmd roomCmd) {
 		cmd.replyErrCh <- r.admitActivePlayer(cmd.client, cmd.name, cmd.userID)
 
 	case cmdSpectate:
+		if cmd.userID != "" {
+			cmd.client.UserID = cmd.userID
+			r.evictUserLocked(cmd.userID, cmd.client)
+		}
 		if len(r.spectators) >= protocol.MaxSpectatorsPerRoom {
 			cmd.replyErrCh <- protocol.ErrCodeSpectatorsFull
 			return
@@ -397,6 +456,12 @@ func (r *Room) handleCmd(cmd roomCmd) {
 
 	case cmdPacket:
 		r.handlePacket(cmd.client, cmd.payload)
+
+	case cmdEvictUser:
+		r.evictUserLocked(cmd.userID, cmd.client)
+		if cmd.doneCh != nil {
+			close(cmd.doneCh)
+		}
 	}
 }
 

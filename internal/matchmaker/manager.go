@@ -165,8 +165,37 @@ func (m *Manager) DeleteRoom(code string) {
 	}
 }
 
+// EvictUser removes any stale active, spectator, or post-match session for userID across
+// rooms (optionally skipping skipRoomCode, which will evict atomically inside its actor).
+func (m *Manager) EvictUser(userID, skipRoomCode string, keep *room.Client) {
+	if userID == "" {
+		return
+	}
+	m.mu.RLock()
+	targets := make([]*room.Room, 0, len(m.rooms))
+	for code, r := range m.rooms {
+		if skipRoomCode != "" && code == skipRoomCode {
+			continue
+		}
+		targets = append(targets, r)
+	}
+	m.mu.RUnlock()
+	for _, r := range targets {
+		r.EvictUser(userID, keep)
+	}
+	m.updateCounts()
+}
+
 func (m *Manager) Join(msg protocol.JoinRoomMsg, c *room.Client, playerName, userID string) (*room.Room, uint8) {
 	c.ConfigureLoadout(msg.WeaponMask, msg.DefaultWpn, msg.Overcharge)
+	if userID != "" {
+		c.UserID = userID
+		skipCode := ""
+		if msg.Action == protocol.JoinActionJoinCode || msg.Action == protocol.JoinActionSpectateCode {
+			skipCode = strings.ToUpper(strings.TrimSpace(msg.Code))
+		}
+		m.EvictUser(userID, skipCode, c)
+	}
 	cleanName := strings.TrimSpace(playerName)
 	if cleanName == "" {
 		cleanName = "LagosPilot"

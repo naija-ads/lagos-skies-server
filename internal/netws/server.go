@@ -21,7 +21,8 @@ import (
 const (
 	MaxConnsPerIP = 24
 	MaxPktsPerSec = 75
-	ReadTimeout   = 75 * time.Second
+	PingInterval  = 10 * time.Second
+	ReadTimeout   = 25 * time.Second
 	WriteTimeout  = 5 * time.Second
 )
 
@@ -299,7 +300,7 @@ func (s *Server) ServeLobbyWS(w http.ResponseWriter, r *http.Request) {
 	defer closeDone()
 
 	go func() {
-		pingTicker := time.NewTicker(25 * time.Second)
+		pingTicker := time.NewTicker(PingInterval)
 		defer pingTicker.Stop()
 		for {
 			select {
@@ -437,7 +438,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	// Write pump (serialized writes; drains burst packets with one deadline syscall)
 	go func() {
-		pingTicker := time.NewTicker(25 * time.Second)
+		pingTicker := time.NewTicker(PingInterval)
 		defer pingTicker.Stop()
 		for {
 			select {
@@ -474,8 +475,19 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(ReadTimeout))
+		return nil
+	})
+
 	var activeRoom *room.Room
-	client := &room.Client{SendFn: sendFn}
+	client := &room.Client{
+		SendFn: sendFn,
+		CloseFn: func() {
+			closeDone()
+			_ = conn.Close()
+		},
+	}
 	defer func() {
 		if activeRoom != nil {
 			activeRoom.Leave(client)
@@ -549,6 +561,8 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			userID := u.ID
 			playerName := u.Username
+			client.UserID = userID
+			s.evictVoiceUser(userID)
 			rm, errCode := s.MM.Join(msg, client, playerName, userID)
 			if errCode != 0 {
 				reason := "Could not join room"
