@@ -55,6 +55,8 @@ type Server struct {
 	lobbyTrigger chan struct{}
 	lobbyStopCh  chan struct{}
 	lobbyStop    sync.Once
+
+	voice *voiceHub
 }
 
 func NewServer(mm *matchmaker.Manager, authHandler *auth.Handler, tracker *metrics.Tracker, allowedOrigins []string) *Server {
@@ -67,6 +69,7 @@ func NewServer(mm *matchmaker.Manager, authHandler *auth.Handler, tracker *metri
 		lobbySubs:      make(map[*lobbySub]struct{}),
 		lobbyTrigger:   make(chan struct{}, 1),
 		lobbyStopCh:    make(chan struct{}),
+		voice:          newVoiceHub(),
 	}
 	if mm != nil {
 		mm.SetOnRoomsChanged(s.NotifyLobbyRoomsChanged)

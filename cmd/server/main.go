@@ -118,6 +118,7 @@ func main() {
 	})
 	mux.HandleFunc("/api/v1/rooms", wsSrv.HandleRooms)
 	mux.HandleFunc("/ws/lobby", wsSrv.ServeLobbyWS)
+	mux.HandleFunc("/ws/voice", wsSrv.ServeVoiceWS)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if adminToken != "" && r.Header.Get("Authorization") != "Bearer "+adminToken {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
