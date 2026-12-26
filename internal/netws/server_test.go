@@ -103,7 +103,7 @@ func TestServeWSRequiresGoogleAuth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("token gen failed: %v", err)
 		}
-		if _, err := store.SignInGoogle(context.Background(), "sub-ws-default", "new@lagos.dev", "LagosPilot42", 10, 0, []string{"smg"}, "smg", tokHash, time.Now().Add(time.Hour)); err != nil {
+		if _, err := store.SignInGoogle(context.Background(), "sub-ws-default", "new@lagos.dev", "LagosPilot42", 10, 0, []string{"smg"}, "smg", []string{"starter"}, "starter", tokHash, time.Now().Add(time.Hour)); err != nil {
 			t.Fatalf("seed user failed: %v", err)
 		}
 		conn := dial(t)
@@ -127,7 +127,7 @@ func TestServeWSRequiresGoogleAuth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("token gen failed: %v", err)
 		}
-		if _, err := store.SignInGoogle(context.Background(), "sub-ws-1", "ace@lagos.dev", "LagosAce", 20, 0, []string{"smg"}, "smg", tokHash, time.Now().Add(time.Hour)); err != nil {
+		if _, err := store.SignInGoogle(context.Background(), "sub-ws-1", "ace@lagos.dev", "LagosAce", 20, 0, []string{"smg"}, "smg", []string{"starter"}, "starter", tokHash, time.Now().Add(time.Hour)); err != nil {
 			t.Fatalf("seed user failed: %v", err)
 		}
 		conn := dial(t)
@@ -168,7 +168,7 @@ func TestCreateRoomHTTPAndLobbyWSSpectateFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("token gen failed: %v", err)
 	}
-	if _, err := store.SignInGoogle(context.Background(), "sub-lobby-1", "host@lagos.dev", "EkoHost", 10, 0, []string{"smg"}, "smg", tokHash, time.Now().Add(time.Hour)); err != nil {
+	if _, err := store.SignInGoogle(context.Background(), "sub-lobby-1", "host@lagos.dev", "EkoHost", 10, 0, []string{"smg"}, "smg", []string{"starter"}, "starter", tokHash, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("seed user failed: %v", err)
 	}
 

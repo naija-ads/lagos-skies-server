@@ -137,6 +137,8 @@ func main() {
 	mux.HandleFunc("/api/v1/profile/sync", authHandler.SyncProfile)
 	mux.HandleFunc("/api/v1/armory/buy", authHandler.BuyWeapon)
 	mux.HandleFunc("/api/v1/armory/equip", authHandler.EquipWeapon)
+	mux.HandleFunc("/api/v1/armory/buy-jetpack", authHandler.BuyJetpack)
+	mux.HandleFunc("/api/v1/armory/equip-jetpack", authHandler.EquipJetpack)
 	mux.HandleFunc("/api/v1/wallet/reward", authHandler.ClaimReward)
 	mux.HandleFunc("/api/v1/wallet/solo", authHandler.ClaimSoloCoins)
 	mux.HandleFunc("/ws", wsSrv.ServeWS)

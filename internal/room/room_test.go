@@ -397,11 +397,11 @@ func TestFinishMatchRecordsCoinsAndStatsInStore(t *testing.T) {
 	defer tracker.Stop()
 	store := d1.NewMemoryStore()
 
-	uA, err := store.SignInGoogle(context.Background(), "sub-rec-a", "a@lagos.dev", "AlphaRec", 10, 0, []string{"smg"}, "smg", "tok-a", time.Now().Add(time.Hour))
+	uA, err := store.SignInGoogle(context.Background(), "sub-rec-a", "a@lagos.dev", "AlphaRec", 10, 0, []string{"smg"}, "smg", []string{"starter"}, "starter", "tok-a", time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatalf("seed A: %v", err)
 	}
-	uB, err := store.SignInGoogle(context.Background(), "sub-rec-b", "b@lagos.dev", "BravoRec", 10, 0, []string{"smg"}, "smg", "tok-b", time.Now().Add(time.Hour))
+	uB, err := store.SignInGoogle(context.Background(), "sub-rec-b", "b@lagos.dev", "BravoRec", 10, 0, []string{"smg"}, "smg", []string{"starter"}, "starter", "tok-b", time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatalf("seed B: %v", err)
 	}

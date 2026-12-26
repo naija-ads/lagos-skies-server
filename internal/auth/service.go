@@ -136,12 +136,14 @@ func (h *Handler) GoogleSignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		IDToken           string   `json:"id_token"`
-		LocalCoins        int      `json:"local_coins"`
-		LocalEarnedCoins  int      `json:"local_earned_coins"`
-		LocalOwnedWeapons []string `json:"local_owned_weapons"`
-		DefaultWeaponID   string   `json:"default_weapon_id"`
-		PreferredUsername string   `json:"preferred_username"`
+		IDToken            string   `json:"id_token"`
+		LocalCoins         int      `json:"local_coins"`
+		LocalEarnedCoins   int      `json:"local_earned_coins"`
+		LocalOwnedWeapons  []string `json:"local_owned_weapons"`
+		DefaultWeaponID    string   `json:"default_weapon_id"`
+		LocalOwnedJetpacks []string `json:"local_owned_jetpacks"`
+		DefaultJetpackID   string   `json:"default_jetpack_id"`
+		PreferredUsername  string   `json:"preferred_username"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
@@ -158,7 +160,7 @@ func (h *Handler) GoogleSignIn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session_error"})
 		return
 	}
-	user, err := h.Store.SignInGoogle(r.Context(), id.Subject, id.Email, preferred, body.LocalCoins, body.LocalEarnedCoins, body.LocalOwnedWeapons, strings.TrimSpace(body.DefaultWeaponID), hashHex, time.Now().Add(SessionTTL))
+	user, err := h.Store.SignInGoogle(r.Context(), id.Subject, id.Email, preferred, body.LocalCoins, body.LocalEarnedCoins, body.LocalOwnedWeapons, strings.TrimSpace(body.DefaultWeaponID), body.LocalOwnedJetpacks, strings.TrimSpace(body.DefaultJetpackID), hashHex, time.Now().Add(SessionTTL))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -322,6 +324,68 @@ func (h *Handler) EquipWeapon(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
 }
 
+func (h *Handler) BuyJetpack(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		return
+	}
+	user, err := h.AuthenticateToken(r.Context(), bearerToken(r))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		JetpackID string `json:"jetpack_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	updated, err := h.Store.BuyJetpack(r.Context(), user.ID, strings.TrimSpace(body.JetpackID))
+	if errors.Is(err, d1.ErrAlreadyOwned) {
+		writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+		return
+	}
+	if errors.Is(err, d1.ErrInsufficient) {
+		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "Not enough coins"})
+		return
+	}
+	if errors.Is(err, d1.ErrInvalidWpn) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid jetpack"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+}
+
+func (h *Handler) EquipJetpack(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		return
+	}
+	user, err := h.AuthenticateToken(r.Context(), bearerToken(r))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		JetpackID string `json:"jetpack_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	updated, err := h.Store.EquipJetpack(r.Context(), user.ID, strings.TrimSpace(body.JetpackID))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+}
+
 func (h *Handler) ClaimReward(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
@@ -371,6 +435,7 @@ func (h *Handler) SyncProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.DefaultWeaponID = strings.TrimSpace(req.DefaultWeaponID)
+	req.DefaultJetpackID = strings.TrimSpace(req.DefaultJetpackID)
 	updated, err := h.Store.SyncProfile(r.Context(), user.ID, req)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

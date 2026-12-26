@@ -28,19 +28,21 @@ var (
 )
 
 type User struct {
-	ID              string   `json:"id"`
-	GoogleSub       string   `json:"-"`
-	Email           string   `json:"email"`
-	Username        string   `json:"username"`
-	Coins           int      `json:"coins"`
-	OwnedWeapons    []string `json:"owned_weapons"`
-	DefaultWeaponID string   `json:"default_weapon_id"`
-	TotalKills      int      `json:"total_kills"`
-	TotalDeaths     int      `json:"total_deaths"`
-	MatchesPlayed   int      `json:"matches_played"`
-	Wins            int      `json:"wins"`
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	ID               string   `json:"id"`
+	GoogleSub        string   `json:"-"`
+	Email            string   `json:"email"`
+	Username         string   `json:"username"`
+	Coins            int      `json:"coins"`
+	OwnedWeapons     []string `json:"owned_weapons"`
+	DefaultWeaponID  string   `json:"default_weapon_id"`
+	OwnedJetpacks    []string `json:"owned_jetpacks"`
+	DefaultJetpackID string   `json:"default_jetpack_id"`
+	TotalKills       int      `json:"total_kills"`
+	TotalDeaths      int      `json:"total_deaths"`
+	MatchesPlayed    int      `json:"matches_played"`
+	Wins             int      `json:"wins"`
+	CreatedAt        string   `json:"created_at"`
+	UpdatedAt        string   `json:"updated_at"`
 }
 
 type MatchSummary struct {
@@ -60,14 +62,16 @@ type PlayerMatchStat struct {
 }
 
 type SyncProfileRequest struct {
-	LocalCoins        int      `json:"local_coins"`
-	LocalOwnedWeapons []string `json:"local_owned_weapons"`
-	DefaultWeaponID   string   `json:"default_weapon_id"`
-	LegacyMerge       bool     `json:"legacy_merge"`
+	LocalCoins         int      `json:"local_coins"`
+	LocalOwnedWeapons  []string `json:"local_owned_weapons"`
+	DefaultWeaponID    string   `json:"default_weapon_id"`
+	LocalOwnedJetpacks []string `json:"local_owned_jetpacks"`
+	DefaultJetpackID   string   `json:"default_jetpack_id"`
+	LegacyMerge        bool     `json:"legacy_merge"`
 }
 
 type Store interface {
-	SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn, tokenHash string, expiresAt time.Time) (User, error)
+	SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn string, localOwnedJetpacks []string, localDefaultJetpack, tokenHash string, expiresAt time.Time) (User, error)
 	GetUserBySession(ctx context.Context, tokenHash string) (User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	IsUsernameTaken(ctx context.Context, username, excludeUserID string) (bool, error)
@@ -75,6 +79,8 @@ type Store interface {
 	SyncProfile(ctx context.Context, userID string, req SyncProfileRequest) (User, error)
 	BuyWeapon(ctx context.Context, userID, weaponID string) (User, error)
 	EquipWeapon(ctx context.Context, userID, weaponID string) (User, error)
+	BuyJetpack(ctx context.Context, userID, jetpackID string) (User, error)
+	EquipJetpack(ctx context.Context, userID, jetpackID string) (User, error)
 	ClaimReward(ctx context.Context, userID, claimID string, amount int) (int, error)
 	ClaimSoloCoins(ctx context.Context, userID, claimID string, amount int) (User, error)
 	RecordMatch(ctx context.Context, summary MatchSummary) error
@@ -118,11 +124,20 @@ func NewD1Store(accountID, databaseID, token string) (*Client, error) {
 	}
 	endpoint := "https://api.cloudflare.com/client/v4/accounts/" + url.PathEscape(strings.TrimSpace(accountID)) +
 		"/d1/database/" + url.PathEscape(strings.TrimSpace(databaseID)) + "/raw"
-	return &Client{
+	c := &Client{
 		endpoint: endpoint,
 		token:    strings.TrimSpace(token),
 		http:     &http.Client{Timeout: 10 * time.Second},
-	}, nil
+	}
+	c.ensureJetpackColumns()
+	return c, nil
+}
+
+func (c *Client) ensureJetpackColumns() {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, _, _ = c.query(ctx, `ALTER TABLE users ADD COLUMN owned_jetpacks TEXT NOT NULL DEFAULT '["starter"]'`)
+	_, _, _ = c.query(ctx, `ALTER TABLE users ADD COLUMN default_jetpack_id TEXT NOT NULL DEFAULT 'starter'`)
 }
 
 func (c *Client) query(ctx context.Context, sql string, params ...string) ([][]any, int64, error) {
@@ -204,6 +219,14 @@ func scanUser(row []any) User {
 	if u.DefaultWeaponID == "" || !contains(u.OwnedWeapons, u.DefaultWeaponID) {
 		u.DefaultWeaponID = "smg"
 	}
+	if len(row) >= 15 {
+		_ = json.Unmarshal([]byte(asStr(row[13])), &u.OwnedJetpacks)
+		u.DefaultJetpackID = asStr(row[14])
+	}
+	u.OwnedJetpacks = sanitizeOwnedJetpacks(u.OwnedJetpacks)
+	if u.DefaultJetpackID == "" || !contains(u.OwnedJetpacks, u.DefaultJetpackID) {
+		u.DefaultJetpackID = "starter"
+	}
 	return u
 }
 
@@ -217,6 +240,35 @@ func sanitizeOwned(in []string) []string {
 		}
 	}
 	return out
+}
+
+func sanitizeOwnedJetpacks(in []string) []string {
+	seen := map[string]bool{"starter": true}
+	out := []string{"starter"}
+	for _, jid := range in {
+		if sim.JetpackIndexByID(jid) >= 0 && !seen[jid] {
+			seen[jid] = true
+			out = append(out, jid)
+		}
+	}
+	return out
+}
+
+func mergeOwnedJetpacks(existing, incoming []string) ([]string, bool) {
+	base := sanitizeOwnedJetpacks(existing)
+	seen := make(map[string]bool, len(base))
+	for _, j := range base {
+		seen[j] = true
+	}
+	changed := false
+	for _, jid := range incoming {
+		if sim.JetpackIndexByID(jid) >= 0 && !seen[jid] {
+			seen[jid] = true
+			base = append(base, jid)
+			changed = true
+		}
+	}
+	return base, changed
 }
 
 func contains(list []string, target string) bool {
@@ -265,9 +317,9 @@ func mergeOwned(existing, incoming []string) ([]string, bool) {
 	return base, changed
 }
 
-const userCols = `id, google_sub, email, username, coins, owned_weapons, default_weapon_id, total_kills, total_deaths, matches_played, wins, created_at, updated_at`
+const userCols = `id, google_sub, email, username, coins, owned_weapons, default_weapon_id, total_kills, total_deaths, matches_played, wins, created_at, updated_at, owned_jetpacks, default_jetpack_id`
 
-func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn, tokenHash string, expiresAt time.Time) (User, error) {
+func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn string, localOwnedJetpacks []string, localDefaultJetpack, tokenHash string, expiresAt time.Time) (User, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE google_sub = ? LIMIT 1`, sub)
 	if err != nil {
@@ -277,6 +329,7 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 	if len(rows) > 0 {
 		u = scanUser(rows[0])
 		mergedOwned, ownedChanged := mergeOwned(u.OwnedWeapons, localOwned)
+		mergedJets, jetsChanged := mergeOwnedJetpacks(u.OwnedJetpacks, localOwnedJetpacks)
 		earnedAdd := localEarnedCoins
 		if earnedAdd < 0 {
 			earnedAdd = 0
@@ -284,17 +337,22 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 		if earnedAdd > 300 {
 			earnedAdd = 300
 		}
-		if ownedChanged || earnedAdd > 0 {
+		if ownedChanged || jetsChanged || earnedAdd > 0 {
 			u.OwnedWeapons = mergedOwned
+			u.OwnedJetpacks = mergedJets
 			u.Coins += earnedAdd
 			if u.DefaultWeaponID == "smg" && localDefaultWpn != "" && contains(u.OwnedWeapons, localDefaultWpn) {
 				u.DefaultWeaponID = localDefaultWpn
 			}
+			if u.DefaultJetpackID == "starter" && localDefaultJetpack != "" && contains(u.OwnedJetpacks, localDefaultJetpack) {
+				u.DefaultJetpackID = localDefaultJetpack
+			}
 			u.UpdatedAt = now
 			ownedJSON, _ := json.Marshal(u.OwnedWeapons)
+			jetsJSON, _ := json.Marshal(u.OwnedJetpacks)
 			_, _, uErr := c.query(ctx,
-				`UPDATE users SET coins = ?, owned_weapons = ?, default_weapon_id = ?, updated_at = ? WHERE id = ?`,
-				fmt.Sprint(u.Coins), string(ownedJSON), u.DefaultWeaponID, now, u.ID)
+				`UPDATE users SET coins = ?, owned_weapons = ?, default_weapon_id = ?, owned_jetpacks = ?, default_jetpack_id = ?, updated_at = ? WHERE id = ?`,
+				fmt.Sprint(u.Coins), string(ownedJSON), u.DefaultWeaponID, string(jetsJSON), u.DefaultJetpackID, now, u.ID)
 			if uErr != nil {
 				return User{}, uErr
 			}
@@ -312,22 +370,30 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 		if localDefaultWpn != "" && contains(owned, localDefaultWpn) {
 			defWpn = localDefaultWpn
 		}
+		ownedJets := sanitizeOwnedJetpacks(localOwnedJetpacks)
+		defJet := "starter"
+		if localDefaultJetpack != "" && contains(ownedJets, localDefaultJetpack) {
+			defJet = localDefaultJetpack
+		}
 		ownedJSON, _ := json.Marshal(owned)
+		jetsJSON, _ := json.Marshal(ownedJets)
 		cleanPref := strings.ToLower(strings.TrimSpace(preferredName))
 		base := sanitizeUsername(preferredName, "")
 		if base == "" || strings.HasPrefix(cleanPref, "lagospilot") || strings.HasPrefix(cleanPref, "pilot_") {
 			base = "pilot_" + strings.ReplaceAll(uuid.NewString()[:6], "-", "")
 		}
 		u = User{
-			ID:              uuid.NewString(),
-			GoogleSub:       sub,
-			Email:           email,
-			Username:        base,
-			Coins:           coins,
-			OwnedWeapons:    owned,
-			DefaultWeaponID: defWpn,
-			CreatedAt:       now,
-			UpdatedAt:       now,
+			ID:               uuid.NewString(),
+			GoogleSub:        sub,
+			Email:            email,
+			Username:         base,
+			Coins:            coins,
+			OwnedWeapons:     owned,
+			DefaultWeaponID:  defWpn,
+			OwnedJetpacks:    ownedJets,
+			DefaultJetpackID: defJet,
+			CreatedAt:        now,
+			UpdatedAt:        now,
 		}
 		// Retry username with random suffix on uniqueness collision
 		var inserted bool
@@ -341,8 +407,8 @@ func (c *Client) SignInGoogle(ctx context.Context, sub, email, preferredName str
 				cand = cand + "_" + suffix
 			}
 			_, _, iErr := c.query(ctx,
-				`INSERT INTO users (`+userCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
-				u.ID, sub, email, cand, fmt.Sprint(coins), string(ownedJSON), defWpn, now, now)
+				`INSERT INTO users (`+userCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?)`,
+				u.ID, sub, email, cand, fmt.Sprint(coins), string(ownedJSON), defWpn, now, now, string(jetsJSON), defJet)
 			if iErr == nil {
 				u.Username = cand
 				inserted = true
@@ -379,6 +445,11 @@ func (c *Client) SyncProfile(ctx context.Context, userID string, req SyncProfile
 	if changed {
 		u.OwnedWeapons = mergedOwned
 	}
+	mergedJets, jetsChanged := mergeOwnedJetpacks(u.OwnedJetpacks, req.LocalOwnedJetpacks)
+	if jetsChanged {
+		u.OwnedJetpacks = mergedJets
+		changed = true
+	}
 	localCoins := req.LocalCoins
 	if localCoins > 500 {
 		localCoins = 500
@@ -391,14 +462,19 @@ func (c *Client) SyncProfile(ctx context.Context, userID string, req SyncProfile
 		u.DefaultWeaponID = req.DefaultWeaponID
 		changed = true
 	}
+	if u.DefaultJetpackID == "starter" && req.DefaultJetpackID != "" && req.DefaultJetpackID != "starter" && contains(u.OwnedJetpacks, req.DefaultJetpackID) {
+		u.DefaultJetpackID = req.DefaultJetpackID
+		changed = true
+	}
 	if !changed {
 		return u, nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	ownedJSON, _ := json.Marshal(u.OwnedWeapons)
+	jetsJSON, _ := json.Marshal(u.OwnedJetpacks)
 	_, _, err = c.query(ctx,
-		`UPDATE users SET coins = ?, owned_weapons = ?, default_weapon_id = ?, updated_at = ? WHERE id = ?`,
-		fmt.Sprint(u.Coins), string(ownedJSON), u.DefaultWeaponID, now, userID)
+		`UPDATE users SET coins = ?, owned_weapons = ?, default_weapon_id = ?, owned_jetpacks = ?, default_jetpack_id = ?, updated_at = ? WHERE id = ?`,
+		fmt.Sprint(u.Coins), string(ownedJSON), u.DefaultWeaponID, string(jetsJSON), u.DefaultJetpackID, now, userID)
 	if err != nil {
 		return User{}, err
 	}
@@ -409,7 +485,7 @@ func (c *Client) SyncProfile(ctx context.Context, userID string, req SyncProfile
 func (c *Client) GetUserBySession(ctx context.Context, tokenHash string) (User, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	rows, _, err := c.query(ctx,
-		`SELECT u.id, u.google_sub, u.email, u.username, u.coins, u.owned_weapons, u.default_weapon_id, u.total_kills, u.total_deaths, u.matches_played, u.wins, u.created_at, u.updated_at
+		`SELECT u.id, u.google_sub, u.email, u.username, u.coins, u.owned_weapons, u.default_weapon_id, u.total_kills, u.total_deaths, u.matches_played, u.wins, u.created_at, u.updated_at, u.owned_jetpacks, u.default_jetpack_id
 		 FROM sessions s JOIN users u ON u.id = s.user_id
 		 WHERE s.token_hash = ? AND s.expires_at > ? LIMIT 1`,
 		tokenHash, now)
@@ -504,6 +580,60 @@ func (c *Client) EquipWeapon(ctx context.Context, userID, weaponID string) (User
 		return User{}, err
 	}
 	u.DefaultWeaponID = weaponID
+	u.UpdatedAt = now
+	return u, nil
+}
+
+func (c *Client) BuyJetpack(ctx context.Context, userID, jetpackID string) (User, error) {
+	jIdx := sim.JetpackIndexByID(jetpackID)
+	if jIdx < 0 {
+		return User{}, ErrInvalidWpn
+	}
+	price := sim.Jetpacks[jIdx].Price
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	u := scanUser(rows[0])
+	if contains(u.OwnedJetpacks, jetpackID) {
+		return u, ErrAlreadyOwned
+	}
+	if u.Coins < price {
+		return User{}, ErrInsufficient
+	}
+	nextOwned := append(u.OwnedJetpacks, jetpackID)
+	jetsJSON, _ := json.Marshal(nextOwned)
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, ch, err := c.query(ctx,
+		`UPDATE users SET coins = coins - ?, owned_jetpacks = ?, updated_at = ? WHERE id = ? AND coins >= ?`,
+		fmt.Sprint(price), string(jetsJSON), now, userID, fmt.Sprint(price))
+	if err != nil {
+		return User{}, err
+	}
+	if ch == 0 {
+		return User{}, ErrInsufficient
+	}
+	u.Coins -= price
+	u.OwnedJetpacks = nextOwned
+	u.UpdatedAt = now
+	return u, nil
+}
+
+func (c *Client) EquipJetpack(ctx context.Context, userID, jetpackID string) (User, error) {
+	rows, _, err := c.query(ctx, `SELECT `+userCols+` FROM users WHERE id = ? LIMIT 1`, userID)
+	if err != nil || len(rows) == 0 {
+		return User{}, ErrNotFound
+	}
+	u := scanUser(rows[0])
+	if !contains(u.OwnedJetpacks, jetpackID) {
+		return User{}, ErrInvalidWpn
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _, err = c.query(ctx, `UPDATE users SET default_jetpack_id = ?, updated_at = ? WHERE id = ?`, jetpackID, now, userID)
+	if err != nil {
+		return User{}, err
+	}
+	u.DefaultJetpackID = jetpackID
 	u.UpdatedAt = now
 	return u, nil
 }
@@ -652,13 +782,14 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn, tokenHash string, expiresAt time.Time) (User, error) {
+func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName string, localCoins, localEarnedCoins int, localOwned []string, localDefaultWpn string, localOwnedJetpacks []string, localDefaultJetpack, tokenHash string, expiresAt time.Time) (User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	if uid, ok := m.bySub[sub]; ok {
 		u := m.users[uid]
 		mergedOwned, ownedChanged := mergeOwned(u.OwnedWeapons, localOwned)
+		mergedJets, jetsChanged := mergeOwnedJetpacks(u.OwnedJetpacks, localOwnedJetpacks)
 		earnedAdd := localEarnedCoins
 		if earnedAdd < 0 {
 			earnedAdd = 0
@@ -666,11 +797,15 @@ func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName 
 		if earnedAdd > 300 {
 			earnedAdd = 300
 		}
-		if ownedChanged || earnedAdd > 0 {
+		if ownedChanged || jetsChanged || earnedAdd > 0 {
 			u.OwnedWeapons = mergedOwned
+			u.OwnedJetpacks = mergedJets
 			u.Coins += earnedAdd
 			if u.DefaultWeaponID == "smg" && localDefaultWpn != "" && contains(u.OwnedWeapons, localDefaultWpn) {
 				u.DefaultWeaponID = localDefaultWpn
+			}
+			if u.DefaultJetpackID == "starter" && localDefaultJetpack != "" && contains(u.OwnedJetpacks, localDefaultJetpack) {
+				u.DefaultJetpackID = localDefaultJetpack
 			}
 			u.UpdatedAt = now
 			m.users[uid] = u
@@ -704,16 +839,23 @@ func (m *MemoryStore) SignInGoogle(_ context.Context, sub, email, preferredName 
 	if localDefaultWpn != "" && contains(owned, localDefaultWpn) {
 		defWpn = localDefaultWpn
 	}
+	ownedJets := sanitizeOwnedJetpacks(localOwnedJetpacks)
+	defJet := "starter"
+	if localDefaultJetpack != "" && contains(ownedJets, localDefaultJetpack) {
+		defJet = localDefaultJetpack
+	}
 	u := User{
-		ID:              uuid.NewString(),
-		GoogleSub:       sub,
-		Email:           email,
-		Username:        name,
-		Coins:           coins,
-		OwnedWeapons:    owned,
-		DefaultWeaponID: defWpn,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		ID:               uuid.NewString(),
+		GoogleSub:        sub,
+		Email:            email,
+		Username:         name,
+		Coins:            coins,
+		OwnedWeapons:     owned,
+		DefaultWeaponID:  defWpn,
+		OwnedJetpacks:    ownedJets,
+		DefaultJetpackID: defJet,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	m.users[u.ID] = u
 	m.bySub[sub] = u.ID
@@ -738,6 +880,11 @@ func (m *MemoryStore) SyncProfile(_ context.Context, userID string, req SyncProf
 	if changed {
 		u.OwnedWeapons = mergedOwned
 	}
+	mergedJets, jetsChanged := mergeOwnedJetpacks(u.OwnedJetpacks, req.LocalOwnedJetpacks)
+	if jetsChanged {
+		u.OwnedJetpacks = mergedJets
+		changed = true
+	}
 	localCoins := req.LocalCoins
 	if localCoins > 500 {
 		localCoins = 500
@@ -748,6 +895,10 @@ func (m *MemoryStore) SyncProfile(_ context.Context, userID string, req SyncProf
 	}
 	if u.DefaultWeaponID == "smg" && req.DefaultWeaponID != "" && req.DefaultWeaponID != "smg" && contains(u.OwnedWeapons, req.DefaultWeaponID) {
 		u.DefaultWeaponID = req.DefaultWeaponID
+		changed = true
+	}
+	if u.DefaultJetpackID == "starter" && req.DefaultJetpackID != "" && req.DefaultJetpackID != "starter" && contains(u.OwnedJetpacks, req.DefaultJetpackID) {
+		u.DefaultJetpackID = req.DefaultJetpackID
 		changed = true
 	}
 	if changed {
@@ -846,6 +997,47 @@ func (m *MemoryStore) EquipWeapon(_ context.Context, userID, weaponID string) (U
 		return User{}, ErrInvalidWpn
 	}
 	u.DefaultWeaponID = weaponID
+	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) BuyJetpack(_ context.Context, userID, jetpackID string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	jIdx := sim.JetpackIndexByID(jetpackID)
+	if jIdx < 0 {
+		return User{}, ErrInvalidWpn
+	}
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if contains(u.OwnedJetpacks, jetpackID) {
+		return u, ErrAlreadyOwned
+	}
+	price := sim.Jetpacks[jIdx].Price
+	if u.Coins < price {
+		return User{}, ErrInsufficient
+	}
+	u.Coins -= price
+	u.OwnedJetpacks = append(u.OwnedJetpacks, jetpackID)
+	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) EquipJetpack(_ context.Context, userID, jetpackID string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	if !contains(u.OwnedJetpacks, jetpackID) {
+		return User{}, ErrInvalidWpn
+	}
+	u.DefaultJetpackID = jetpackID
 	u.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	m.users[userID] = u
 	return u, nil

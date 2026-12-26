@@ -171,4 +171,32 @@ func TestGoogleAuthUsernameAndArmoryFlow(t *testing.T) {
 	if syncResp.User.Coins != 60 || len(syncResp.User.OwnedWeapons) != 4 || syncResp.User.DefaultWeaponID != "rifle" {
 		t.Fatalf("unexpected legacy sync result: %+v", syncResp.User)
 	}
+
+	// 9. Buy & equip Eko Turbo Mk-II dash jetpack (30 coins -> 30 left) and verify /auth/me syncs it
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/armory/buy-jetpack", bytes.NewBufferString(`{"jetpack_id":"eko_dash"}`))
+	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	rec = httptest.NewRecorder()
+	h.BuyJetpack(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("buy jetpack failed: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/armory/equip-jetpack", bytes.NewBufferString(`{"jetpack_id":"eko_dash"}`))
+	req.Header.Set("Authorization", "Bearer "+resp.Token)
+	rec = httptest.NewRecorder()
+	h.EquipJetpack(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("equip jetpack failed: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+resp2.Token)
+	rec = httptest.NewRecorder()
+	h.Me(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("device 2 /auth/me failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var meJet struct{ User d1.User `json:"user"` }
+	_ = json.Unmarshal(rec.Body.Bytes(), &meJet)
+	if meJet.User.Coins != 30 || meJet.User.DefaultJetpackID != "eko_dash" || len(meJet.User.OwnedJetpacks) != 2 {
+		t.Fatalf("device 2 did not receive synced jetpack: %+v", meJet.User)
+	}
 }

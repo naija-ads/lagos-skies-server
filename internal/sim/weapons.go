@@ -33,6 +33,32 @@ func WeaponIndexByID(id string) int {
 	return -1
 }
 
+// JetpackSpec mirrors naija-ads-game-sdk-demo/scripts/player/jetpack_data.gd.
+type JetpackSpec struct {
+	ID           string
+	Price        int
+	HasDash      bool
+	DashCooldown float32
+}
+
+const NumJetpacks = 4
+
+var Jetpacks = [NumJetpacks]JetpackSpec{
+	{ID: "starter", Price: 0, HasDash: false, DashCooldown: 0},
+	{ID: "eko_dash", Price: 30, HasDash: true, DashCooldown: 5.0},
+	{ID: "third_mainland", Price: 60, HasDash: true, DashCooldown: 5.0},
+	{ID: "naija_apex", Price: 95, HasDash: true, DashCooldown: 5.0},
+}
+
+func JetpackIndexByID(id string) int {
+	for i := range Jetpacks {
+		if Jetpacks[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
 // SpreadOffset returns deterministic pellet angular spread matching Godot's BinaryCodec.spread_offset.
 func SpreadOffset(seed uint16, pelletIdx int, spread float32) float32 {
 	if spread <= 0 {
