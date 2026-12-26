@@ -3,14 +3,19 @@ package room
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/naija-ads/lagos-skies-server/internal/d1"
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
 	"github.com/naija-ads/lagos-skies-server/internal/protocol"
+	"github.com/naija-ads/lagos-skies-server/internal/replay"
 	"github.com/naija-ads/lagos-skies-server/internal/sim"
+	"github.com/naija-ads/lagos-skies-server/internal/storage"
 )
 
 // Instant zero-validation relay room actor:
@@ -75,6 +80,7 @@ const (
 	cmdLeave
 	cmdPacket
 	cmdEvictUser
+	cmdVoiceState
 )
 
 type roomCmd struct {
@@ -83,17 +89,31 @@ type roomCmd struct {
 	name       string
 	userID     string
 	payload    []byte
+	voiceEvent replay.VoiceEvent
 	replyErrCh chan uint8
 	doneCh     chan struct{}
 }
 
+// MatchLifecycleEvent notifies voice/replay subsystems when a room's in-memory match
+// starts, finishes normally (dump to R2/D1), or is abandoned (discard memory).
+type MatchLifecycleEvent struct {
+	RoomCode     string
+	MatchID      string
+	StartedAtMs  int64
+	Active       bool
+	Finished     bool
+	Participants []string
+}
+
 type Room struct {
-	Cfg           Config
-	Arena         *sim.Arena
-	Store         d1.Store
-	Tracker       *metrics.Tracker
-	OnEmpty       func(code string)
-	OnInfoChanged func()
+	Cfg              Config
+	Arena            *sim.Arena
+	Store            d1.Store
+	Blobs            storage.BlobStore
+	Tracker          *metrics.Tracker
+	OnEmpty          func(code string)
+	OnInfoChanged    func()
+	OnMatchLifecycle func(ev MatchLifecycleEvent)
 
 	cmds     chan roomCmd
 	stopCh   chan struct{}
@@ -114,6 +134,7 @@ type Room struct {
 	postMatchSince time.Time
 	everHadClient  bool
 	matchStarted   bool
+	recorder       *replay.Recorder
 
 	relayBuf []byte
 
@@ -243,6 +264,21 @@ func (r *Room) ForwardPacket(c *Client, payload []byte) {
 	case r.cmds <- roomCmd{kind: cmdPacket, client: c, payload: cp}:
 	default:
 	}
+}
+
+// RecordVoiceState enqueues a lightweight speaking-state change into the room's
+// in-memory replay buffer (non-blocking, zero effect if no match is playing).
+func (r *Room) RecordVoiceState(ev replay.VoiceEvent) {
+	select {
+	case r.cmds <- roomCmd{kind: cmdVoiceState, voiceEvent: ev}:
+	default:
+	}
+}
+
+// SetReplayHooks attaches blob storage and match-lifecycle notifications.
+func (r *Room) SetReplayHooks(blobs storage.BlobStore, onLifecycle func(MatchLifecycleEvent)) {
+	r.Blobs = blobs
+	r.OnMatchLifecycle = onLifecycle
 }
 
 func (r *Room) run() {
@@ -421,6 +457,17 @@ func (r *Room) admitActivePlayer(c *Client, name, userID string) uint8 {
 
 	r.sendRoomJoined(c)
 	r.relayBuf = protocol.AppendPlayerJoin(r.relayBuf, uint8(slot), team, defWpn, sp.X, sp.Y, name)
+	if r.recorder != nil && r.phase == protocol.PhasePlaying {
+		r.recorder.RecordPlayerJoin(time.Now(), replay.PlayerSnapshot{
+			Slot:   uint8(slot),
+			UserID: userID,
+			Name:   name,
+			Team:   team,
+			Wpn:    defWpn,
+			X:      sp.X,
+			Y:      sp.Y,
+		}, r.relayBuf)
+	}
 	r.broadcastExcept(uint8(slot), r.relayBuf)
 
 	r.evaluatePhaseTransition()
@@ -461,6 +508,11 @@ func (r *Room) handleCmd(cmd roomCmd) {
 		r.evictUserLocked(cmd.userID, cmd.client)
 		if cmd.doneCh != nil {
 			close(cmd.doneCh)
+		}
+
+	case cmdVoiceState:
+		if r.recorder != nil && r.phase == protocol.PhasePlaying {
+			r.recorder.RecordVoiceState(time.Now(), cmd.voiceEvent)
 		}
 	}
 }
@@ -507,6 +559,9 @@ func (r *Room) removeClient(c *Client) {
 	r.clients[slot] = nil
 	r.players[slot] = sim.Player{}
 	r.relayBuf = protocol.AppendPlayerLeave(r.relayBuf, uint8(slot))
+	if r.recorder != nil && r.phase == protocol.PhasePlaying {
+		r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+	}
 	r.broadcastAll(r.relayBuf)
 
 	if r.activeCount() == 0 {
@@ -515,6 +570,18 @@ func (r *Room) removeClient(c *Client) {
 				r.emptySince = time.Now()
 			} else if r.postMatchSince.IsZero() {
 				r.postMatchSince = time.Now()
+			}
+		}
+		if r.recorder != nil {
+			abandonedID := r.recorder.MatchID()
+			r.recorder = nil
+			if r.OnMatchLifecycle != nil {
+				go r.OnMatchLifecycle(MatchLifecycleEvent{
+					RoomCode: r.Cfg.Code,
+					MatchID:  abandonedID,
+					Active:   false,
+					Finished: false,
+				})
 			}
 		}
 		r.phase = protocol.PhaseWaiting
@@ -566,6 +633,7 @@ func (r *Room) startMatch() {
 		r.relayBuf = protocol.AppendCrate(r.relayBuf, uint8(i), protocol.CrateIntact, sim.CrateMaxHP)
 		r.broadcastAll(r.relayBuf)
 	}
+	initialPlayers := make([]replay.PlayerSnapshot, 0, 8)
 	for i := range r.players {
 		p := &r.players[i]
 		if !p.Active {
@@ -578,9 +646,36 @@ func (r *Room) startMatch() {
 		p.IsDead = false
 		p.Kills = 0
 		p.Deaths = 0
+		initialPlayers = append(initialPlayers, replay.PlayerSnapshot{
+			Slot:   uint8(i),
+			UserID: p.UserID,
+			Name:   p.Name,
+			Team:   p.Team,
+			Wpn:    p.WeaponIdx,
+			X:      sp.X,
+			Y:      sp.Y,
+		})
 		r.relayBuf = protocol.AppendRespawn(r.relayBuf, uint8(i), sp.X, sp.Y, p.WeaponIdx, uint8(p.HP), uint8(p.Fuel))
 		r.broadcastAll(r.relayBuf)
 	}
+
+	modeStr := "ffa"
+	if r.Cfg.Mode == protocol.ModeTDM {
+		modeStr = "tdm"
+	}
+	matchID := uuid.NewString()
+	now := time.Now().UTC()
+	r.recorder = replay.NewRecorder(matchID, r.Cfg.Code, r.Cfg.Name, modeStr, r.Cfg.TimeMin, r.Cfg.KillLimit, now, initialPlayers)
+	if r.OnMatchLifecycle != nil {
+		go r.OnMatchLifecycle(MatchLifecycleEvent{
+			RoomCode:    r.Cfg.Code,
+			MatchID:     matchID,
+			StartedAtMs: r.recorder.StartedAtMs(),
+			Active:      true,
+			Finished:    false,
+		})
+	}
+
 	r.relayBuf = protocol.AppendPhaseChange(r.relayBuf, r.phase, 0)
 	r.broadcastAll(r.relayBuf)
 	r.publishInfo()
@@ -654,6 +749,9 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 		p.HP = int(msg.HP)
 		p.WeaponIdx = msg.State & protocol.StateWpnMask
 		r.relayBuf = protocol.AppendPlayerState(r.relayBuf, uint8(slot), b)
+		if r.recorder != nil && r.phase == protocol.PhasePlaying {
+			r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+		}
 		r.broadcastExcept(uint8(slot), r.relayBuf)
 
 	case protocol.OpCShot:
@@ -662,6 +760,9 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 		}
 		// Zero-validation instant bullet event relay to all other players
 		r.relayBuf = protocol.AppendShotRelay(r.relayBuf, uint8(slot), b)
+		if r.recorder != nil && r.phase == protocol.PhasePlaying {
+			r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+		}
 		r.broadcastExcept(uint8(slot), r.relayBuf)
 
 	case protocol.OpCHit:
@@ -686,7 +787,11 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 			v.HP = 0
 		}
 		isKill := v.HP <= 0
+		now := time.Now()
 		r.relayBuf = protocol.AppendHit(r.relayBuf, uint8(slot), uint8(vicSlot), b[2], uint8(v.HP), int8(b[3]), int8(b[4]), isKill)
+		if r.recorder != nil {
+			r.recorder.RecordGamePacket(now, r.relayBuf)
+		}
 		r.broadcastAll(r.relayBuf)
 		if isKill {
 			v.IsDead = true
@@ -700,6 +805,9 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 				}
 			}
 			r.relayBuf = protocol.AppendDeath(r.relayBuf, uint8(vicSlot), uint8(slot), uint16(sim.RespawnWaitSec*10), uint8(p.Kills), uint8(v.Deaths), r.teamAScore, r.teamBScore)
+			if r.recorder != nil {
+				r.recorder.RecordGamePacket(now, r.relayBuf)
+			}
 			r.broadcastAll(r.relayBuf)
 			if r.Cfg.KillLimit > 0 {
 				if r.Cfg.Mode == protocol.ModeTDM {
@@ -739,6 +847,9 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 			return
 		}
 		r.relayBuf = protocol.AppendCrate(r.relayBuf, uint8(ci), st, 0)
+		if r.recorder != nil && r.phase == protocol.PhasePlaying {
+			r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+		}
 		r.broadcastExcept(uint8(slot), r.relayBuf)
 
 	case protocol.OpCRespawn:
@@ -755,6 +866,9 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 		}
 		p.IsDead = false
 		r.relayBuf = protocol.AppendRespawnRelay(r.relayBuf, uint8(slot), b)
+		if r.recorder != nil && r.phase == protocol.PhasePlaying {
+			r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+		}
 		r.broadcastExcept(uint8(slot), r.relayBuf)
 
 	case protocol.OpCPing:
@@ -844,12 +958,18 @@ func (r *Room) housekeep(dt float32) {
 				cr.PickupActive = false
 				cr.HP = sim.CrateMaxHP
 				r.relayBuf = protocol.AppendCrate(r.relayBuf, uint8(ci), protocol.CrateIntact, sim.CrateMaxHP)
+				if r.recorder != nil {
+					r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+				}
 				r.broadcastAll(r.relayBuf)
 			}
 		}
 		// Send tiny 6-byte clock sync once per second (1 Hz)
 		if r.housekeepSeq%2 == 0 {
 			r.relayBuf = protocol.AppendClock(r.relayBuf, uint16(r.timeLeft*10), r.phase, r.teamAScore, r.teamBScore)
+			if r.recorder != nil {
+				r.recorder.RecordGamePacket(time.Now(), r.relayBuf)
+			}
 			r.broadcastAll(r.relayBuf)
 		}
 	}
@@ -890,6 +1010,7 @@ func (r *Room) finishMatch() {
 	var cnt uint8
 	summary := d1.MatchSummary{
 		RoomCode:    r.Cfg.Code,
+		RoomName:    r.Cfg.Name,
 		Mode:        "ffa",
 		WinnerName:  winnerName,
 		DurationSec: int(r.Cfg.TimeMin) * 60,
@@ -897,6 +1018,7 @@ func (r *Room) finishMatch() {
 	if r.Cfg.Mode == protocol.ModeTDM {
 		summary.Mode = "tdm"
 	}
+	finalSnapshots := make([]replay.PlayerSnapshot, 0, 8)
 	for i := range r.players {
 		p := &r.players[i]
 		if !p.Active {
@@ -916,10 +1038,26 @@ func (r *Room) finishMatch() {
 			Deaths: p.Deaths,
 			Won:    won,
 		})
+		finalSnapshots = append(finalSnapshots, replay.PlayerSnapshot{
+			Slot:   p.Slot,
+			UserID: p.UserID,
+			Name:   p.Name,
+			Team:   p.Team,
+			Wpn:    p.WeaponIdx,
+			X:      p.X,
+			Y:      p.Y,
+			Kills:  p.Kills,
+			Deaths: p.Deaths,
+			Won:    won,
+		})
 	}
 	summary.PlayerCount = int(cnt)
 	r.relayBuf[countIdx] = cnt
 	matchOverPkt := append([]byte(nil), r.relayBuf...)
+
+	// Detach in-memory replay recorder BEFORE clearing active seats so we dump once asynchronously.
+	rec := r.recorder
+	r.recorder = nil
 
 	// Collect recipients BEFORE clearing active seats, then publish room state BEFORE
 	// delivering OpSMatchOver so any immediate lobby/room check sees phase="match_over" & players=0.
@@ -965,12 +1103,70 @@ func (r *Room) finishMatch() {
 		}
 	}
 
-	if r.Store != nil && wasStarted {
-		go func(s d1.MatchSummary) {
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			defer cancel()
-			_ = r.Store.RecordMatch(ctx, s)
-		}(summary)
+	if wasStarted {
+		endNow := time.Now().UTC()
+		if rec != nil {
+			rec.RecordGamePacket(endNow, matchOverPkt)
+			res, err := rec.Finalize(endNow, finalSnapshots)
+			if err == nil {
+				summary.ID = res.MatchID
+				summary.StartedAt = time.UnixMilli(rec.StartedAtMs()).UTC().Format(time.RFC3339)
+				if res.DurationMs >= 1000 {
+					summary.DurationSec = res.DurationMs / 1000
+				}
+				if pJSON, mErr := json.Marshal(res.Participants); mErr == nil {
+					summary.PlayersJSON = string(pJSON)
+				}
+				if hJSON, mErr := json.Marshal(res.Highlights); mErr == nil {
+					summary.HighlightsJSON = string(hJSON)
+				}
+				participantIDs := make([]string, 0, len(res.Participants))
+				for _, pt := range res.Participants {
+					if pt.UserID != "" {
+						participantIDs = append(participantIDs, pt.UserID)
+					}
+				}
+				if r.OnMatchLifecycle != nil {
+					go r.OnMatchLifecycle(MatchLifecycleEvent{
+						RoomCode:     r.Cfg.Code,
+						MatchID:      res.MatchID,
+						StartedAtMs:  rec.StartedAtMs(),
+						Active:       false,
+						Finished:     true,
+						Participants: participantIDs,
+					})
+				}
+				blobs := r.Blobs
+				store := r.Store
+				go func(s d1.MatchSummary, gz []byte) {
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					if blobs != nil && len(gz) > 0 {
+						key := "replays/" + s.ID + "/replay.lsr.gz"
+						if pErr := blobs.Put(ctx, key, "application/gzip", gz); pErr != nil {
+							log.Printf("[replay] upload %s failed: %v", key, pErr)
+						} else {
+							s.ReplayKey = key
+							s.ReplayBytes = len(gz)
+							log.Printf("[replay] dumped %s (%d B gzipped, %d players)", key, len(gz), s.PlayerCount)
+						}
+					}
+					if store != nil {
+						if rErr := store.RecordMatch(ctx, s); rErr != nil {
+							log.Printf("[replay] record match %s failed: %v", s.ID, rErr)
+						}
+					}
+				}(summary, res.Gzipped)
+				return
+			}
+		}
+		if r.Store != nil {
+			go func(s d1.MatchSummary) {
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				_ = r.Store.RecordMatch(ctx, s)
+			}(summary)
+		}
 	}
 }
 

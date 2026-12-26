@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/naija-ads/lagos-skies-server/internal/auth"
+	"github.com/naija-ads/lagos-skies-server/internal/replay"
 )
 
 const (
@@ -65,16 +66,72 @@ func (vc *voiceClient) send(data []byte) bool {
 	}
 }
 
+type roomMatchRec struct {
+	MatchID     string `json:"match_id"`
+	StartedAtMs int64  `json:"started_at_ms"`
+	Active      bool   `json:"active"`
+}
+
 type voiceHub struct {
-	mu    sync.RWMutex
-	rooms map[string]map[string]*voiceClient
-	seq   atomic.Uint64
+	mu      sync.RWMutex
+	rooms   map[string]map[string]*voiceClient
+	matches map[string]roomMatchRec
+	seq     atomic.Uint64
 }
 
 func newVoiceHub() *voiceHub {
 	return &voiceHub{
-		rooms: make(map[string]map[string]*voiceClient),
+		rooms:   make(map[string]map[string]*voiceClient),
+		matches: make(map[string]roomMatchRec),
 	}
+}
+
+func (h *voiceHub) notifyMatchRecording(roomCode, matchID string, startedAtMs int64, active, finished bool) {
+	code := sanitizeRoomCode(roomCode)
+	if code == "" {
+		return
+	}
+	h.mu.Lock()
+	if active && matchID != "" {
+		h.matches[code] = roomMatchRec{
+			MatchID:     matchID,
+			StartedAtMs: startedAtMs,
+			Active:      true,
+		}
+	} else {
+		delete(h.matches, code)
+	}
+	peers := h.rooms[code]
+	recipients := make([]*voiceClient, 0, len(peers))
+	for _, p := range peers {
+		recipients = append(recipients, p)
+	}
+	h.mu.Unlock()
+	if len(recipients) == 0 {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"type":          "match_recording",
+		"match_id":      matchID,
+		"started_at_ms": startedAtMs,
+		"server_ms":     time.Now().UTC().UnixMilli(),
+		"active":        active,
+		"finished":      finished,
+	})
+	if err != nil {
+		return
+	}
+	for _, rec := range recipients {
+		rec.send(payload)
+	}
+}
+
+func (h *voiceHub) currentMatch(roomCode string) (roomMatchRec, bool) {
+	code := sanitizeRoomCode(roomCode)
+	h.mu.RLock()
+	m, ok := h.matches[code]
+	h.mu.RUnlock()
+	return m, ok
 }
 
 func (h *voiceHub) nextID(userID string) string {
@@ -498,12 +555,17 @@ func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
 			joined = true
 			log.Printf("[voice] %s joined room %s (%d peers)", vc.info.Name, roomCode, len(existing)+1)
 
-			sendJSON(vc, map[string]any{
-				"type":    "welcome",
-				"self_id": vc.info.ID,
-				"self":    vc.info,
-				"peers":   existing,
-			})
+			welcomePayload := map[string]any{
+				"type":      "welcome",
+				"self_id":   vc.info.ID,
+				"self":      vc.info,
+				"peers":     existing,
+				"server_ms": time.Now().UTC().UnixMilli(),
+			}
+			if activeMatch, hasMatch := s.voice.currentMatch(roomCode); hasMatch && activeMatch.Active {
+				welcomePayload["match_recording"] = activeMatch
+			}
+			sendJSON(vc, welcomePayload)
 
 			joinEvt, err := json.Marshal(map[string]any{
 				"type": "peer_joined",
@@ -533,7 +595,9 @@ func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "state", "meta":
+			var prevSpeaking bool
 			snap, recipients, ok := s.voice.updatePeer(vc.room, vc.info.ID, func(info *voicePeerInfo) {
+				prevSpeaking = info.Speaking
 				if msg.Muted != nil {
 					info.Muted = *msg.Muted
 					if info.Muted {
@@ -559,6 +623,15 @@ func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				continue
 			}
+			if snap.Speaking != prevSpeaking && s.MM != nil && !snap.Spectator && snap.Slot >= 0 && snap.Slot < 8 {
+				s.MM.RecordVoiceState(vc.room, replay.VoiceEvent{
+					Slot:     uint8(snap.Slot),
+					UserID:   snap.UserID,
+					Name:     snap.Name,
+					Speaking: snap.Speaking,
+					Channel:  snap.Channel,
+				})
+			}
 			b, err := json.Marshal(map[string]any{
 				"type": "peer_state",
 				"peer": snap,
@@ -570,7 +643,7 @@ func (s *Server) ServeVoiceWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "ping":
-			sendJSON(vc, map[string]any{"type": "pong"})
+			sendJSON(vc, map[string]any{"type": "pong", "server_ms": time.Now().UTC().UnixMilli()})
 		}
 	}
 }

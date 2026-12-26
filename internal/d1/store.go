@@ -46,12 +46,53 @@ type User struct {
 }
 
 type MatchSummary struct {
-	RoomCode    string
-	Mode        string
-	WinnerName  string
-	DurationSec int
-	PlayerCount int
-	Players     []PlayerMatchStat
+	ID             string
+	RoomCode       string
+	RoomName       string
+	Mode           string
+	WinnerName     string
+	DurationSec    int
+	PlayerCount    int
+	StartedAt      string
+	ReplayKey      string
+	ReplayBytes    int
+	PlayersJSON    string
+	HighlightsJSON string
+	Players        []PlayerMatchStat
+}
+
+type MatchRecord struct {
+	ID             string          `json:"id"`
+	RoomCode       string          `json:"room_code"`
+	RoomName       string          `json:"room_name"`
+	Mode           string          `json:"mode"`
+	WinnerName     string          `json:"winner_name"`
+	DurationSec    int             `json:"duration_sec"`
+	PlayerCount    int             `json:"player_count"`
+	StartedAt      string          `json:"started_at"`
+	EndedAt        string          `json:"ended_at"`
+	ReplayKey      string          `json:"replay_key"`
+	ReplayBytes    int             `json:"replay_bytes"`
+	HasReplay      bool            `json:"has_replay"`
+	VoiceClipCount int             `json:"voice_clip_count"`
+	Players        json.RawMessage `json:"players"`
+	Highlights     json.RawMessage `json:"highlights"`
+}
+
+type VoiceClipRecord struct {
+	ID         string `json:"id"`
+	MatchID    string `json:"match_id"`
+	UserID     string `json:"user_id"`
+	Username   string `json:"username"`
+	Slot       int    `json:"slot"`
+	Team       int    `json:"team"`
+	Channel    string `json:"channel"`
+	StartMs    int    `json:"start_ms"`
+	DurationMs int    `json:"duration_ms"`
+	MimeType   string `json:"mime_type"`
+	StorageKey string `json:"storage_key"`
+	SizeBytes  int    `json:"size_bytes"`
+	CreatedAt  string `json:"created_at"`
 }
 
 type PlayerMatchStat struct {
@@ -85,6 +126,9 @@ type Store interface {
 	ClaimSoloCoins(ctx context.Context, userID, claimID string, amount int) (User, error)
 	RecordMatch(ctx context.Context, summary MatchSummary) error
 	AddOnlineLeaveStats(ctx context.Context, userID string, kills, deaths int) error
+	SaveVoiceClips(ctx context.Context, matchID string, clips []VoiceClipRecord) error
+	ListMatches(ctx context.Context, limit int) ([]MatchRecord, error)
+	GetMatch(ctx context.Context, matchID string) (MatchRecord, []VoiceClipRecord, error)
 }
 
 // --- Cloudflare D1 REST Client ---
@@ -130,6 +174,7 @@ func NewD1Store(accountID, databaseID, token string) (*Client, error) {
 		http:     &http.Client{Timeout: 10 * time.Second},
 	}
 	c.ensureJetpackColumns()
+	c.ensureReplaySchema()
 	return c, nil
 }
 
@@ -138,6 +183,33 @@ func (c *Client) ensureJetpackColumns() {
 	defer cancel()
 	_, _, _ = c.query(ctx, `ALTER TABLE users ADD COLUMN owned_jetpacks TEXT NOT NULL DEFAULT '["starter"]'`)
 	_, _, _ = c.query(ctx, `ALTER TABLE users ADD COLUMN default_jetpack_id TEXT NOT NULL DEFAULT 'starter'`)
+}
+
+func (c *Client) ensureReplaySchema() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN room_name TEXT NOT NULL DEFAULT ''`)
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`)
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN replay_key TEXT NOT NULL DEFAULT ''`)
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN replay_bytes INTEGER NOT NULL DEFAULT 0`)
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN players_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN highlights_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _, _ = c.query(ctx, `ALTER TABLE match_history ADD COLUMN voice_clip_count INTEGER NOT NULL DEFAULT 0`)
+	_, _, _ = c.query(ctx, `CREATE TABLE IF NOT EXISTS match_voice_clips (
+		id TEXT PRIMARY KEY,
+		match_id TEXT NOT NULL,
+		user_id TEXT NOT NULL,
+		username TEXT NOT NULL,
+		slot INTEGER NOT NULL,
+		team INTEGER NOT NULL DEFAULT 0,
+		channel TEXT NOT NULL DEFAULT 'all',
+		start_ms INTEGER NOT NULL,
+		duration_ms INTEGER NOT NULL,
+		mime_type TEXT NOT NULL,
+		storage_key TEXT NOT NULL,
+		size_bytes INTEGER NOT NULL,
+		created_at TEXT NOT NULL
+	)`)
 }
 
 func (c *Client) query(ctx context.Context, sql string, params ...string) ([][]any, int64, error) {
@@ -732,12 +804,24 @@ func (c *Client) AddOnlineLeaveStats(ctx context.Context, userID string, kills, 
 
 func (c *Client) RecordMatch(ctx context.Context, summary MatchSummary) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := func() (int64, error) {
-		_, ch, e := c.query(ctx,
-			`INSERT INTO match_history (id, room_code, mode, winner_name, duration_sec, player_count, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			uuid.NewString(), summary.RoomCode, summary.Mode, summary.WinnerName, fmt.Sprint(summary.DurationSec), fmt.Sprint(summary.PlayerCount), now)
-		return ch, e
-	}()
+	matchID := strings.TrimSpace(summary.ID)
+	if matchID == "" {
+		matchID = uuid.NewString()
+	}
+	playersJSON := strings.TrimSpace(summary.PlayersJSON)
+	if playersJSON == "" {
+		playersJSON = "[]"
+	}
+	highlightsJSON := strings.TrimSpace(summary.HighlightsJSON)
+	if highlightsJSON == "" {
+		highlightsJSON = "[]"
+	}
+	_, _, err := c.query(ctx,
+		`INSERT INTO match_history (id, room_code, room_name, mode, winner_name, duration_sec, player_count, started_at, ended_at, replay_key, replay_bytes, players_json, highlights_json, voice_clip_count)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		matchID, summary.RoomCode, summary.RoomName, summary.Mode, summary.WinnerName,
+		fmt.Sprint(summary.DurationSec), fmt.Sprint(summary.PlayerCount), summary.StartedAt, now,
+		summary.ReplayKey, fmt.Sprint(summary.ReplayBytes), playersJSON, highlightsJSON)
 	if err != nil {
 		return err
 	}
@@ -756,6 +840,133 @@ func (c *Client) RecordMatch(ctx context.Context, summary MatchSummary) error {
 	return nil
 }
 
+func safeJSONRaw(s string) json.RawMessage {
+	s = strings.TrimSpace(s)
+	if s == "" || !json.Valid([]byte(s)) {
+		return json.RawMessage("[]")
+	}
+	return json.RawMessage(s)
+}
+
+func scanMatchRecord(row []any) MatchRecord {
+	rk := asStr(row[9])
+	return MatchRecord{
+		ID:             asStr(row[0]),
+		RoomCode:       asStr(row[1]),
+		RoomName:       asStr(row[2]),
+		Mode:           asStr(row[3]),
+		WinnerName:     asStr(row[4]),
+		DurationSec:    asInt(row[5]),
+		PlayerCount:    asInt(row[6]),
+		StartedAt:      asStr(row[7]),
+		EndedAt:        asStr(row[8]),
+		ReplayKey:      rk,
+		ReplayBytes:    asInt(row[10]),
+		HasReplay:      rk != "",
+		Players:        safeJSONRaw(asStr(row[11])),
+		Highlights:     safeJSONRaw(asStr(row[12])),
+		VoiceClipCount: asInt(row[13]),
+	}
+}
+
+func scanVoiceClip(row []any) VoiceClipRecord {
+	return VoiceClipRecord{
+		ID:         asStr(row[0]),
+		MatchID:    asStr(row[1]),
+		UserID:     asStr(row[2]),
+		Username:   asStr(row[3]),
+		Slot:       asInt(row[4]),
+		Team:       asInt(row[5]),
+		Channel:    asStr(row[6]),
+		StartMs:    asInt(row[7]),
+		DurationMs: asInt(row[8]),
+		MimeType:   asStr(row[9]),
+		StorageKey: asStr(row[10]),
+		SizeBytes:  asInt(row[11]),
+		CreatedAt:  asStr(row[12]),
+	}
+}
+
+const matchRecordCols = `id, room_code, room_name, mode, winner_name, duration_sec, player_count, started_at, ended_at, replay_key, replay_bytes, players_json, highlights_json, voice_clip_count`
+
+func (c *Client) SaveVoiceClips(ctx context.Context, matchID string, clips []VoiceClipRecord) error {
+	if len(clips) == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	saved := 0
+	for _, cl := range clips {
+		cid := strings.TrimSpace(cl.ID)
+		if cid == "" {
+			cid = uuid.NewString()
+		}
+		created := cl.CreatedAt
+		if created == "" {
+			created = now
+		}
+		_, _, err := c.query(ctx,
+			`INSERT INTO match_voice_clips (id, match_id, user_id, username, slot, team, channel, start_ms, duration_ms, mime_type, storage_key, size_bytes, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cid, matchID, cl.UserID, cl.Username, fmt.Sprint(cl.Slot), fmt.Sprint(cl.Team),
+			cl.Channel, fmt.Sprint(cl.StartMs), fmt.Sprint(cl.DurationMs), cl.MimeType,
+			cl.StorageKey, fmt.Sprint(cl.SizeBytes), created)
+		if err != nil {
+			return err
+		}
+		saved++
+	}
+	if saved > 0 {
+		_, _, _ = c.query(ctx,
+			`UPDATE match_history SET voice_clip_count = (SELECT COUNT(*) FROM match_voice_clips WHERE match_id = ?) WHERE id = ?`,
+			matchID, matchID)
+	}
+	return nil
+}
+
+func (c *Client) ListMatches(ctx context.Context, limit int) ([]MatchRecord, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, _, err := c.query(ctx,
+		`SELECT `+matchRecordCols+` FROM match_history ORDER BY ended_at DESC LIMIT ?`,
+		fmt.Sprint(limit))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MatchRecord, 0, len(rows))
+	for _, r := range rows {
+		if len(r) >= 14 {
+			out = append(out, scanMatchRecord(r))
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) GetMatch(ctx context.Context, matchID string) (MatchRecord, []VoiceClipRecord, error) {
+	rows, _, err := c.query(ctx,
+		`SELECT `+matchRecordCols+` FROM match_history WHERE id = ? LIMIT 1`, matchID)
+	if err != nil {
+		return MatchRecord{}, nil, err
+	}
+	if len(rows) == 0 || len(rows[0]) < 14 {
+		return MatchRecord{}, nil, ErrNotFound
+	}
+	m := scanMatchRecord(rows[0])
+	vRows, _, err := c.query(ctx,
+		`SELECT id, match_id, user_id, username, slot, team, channel, start_ms, duration_ms, mime_type, storage_key, size_bytes, created_at
+		 FROM match_voice_clips WHERE match_id = ? ORDER BY start_ms ASC, id ASC`, matchID)
+	if err != nil {
+		return m, nil, err
+	}
+	clips := make([]VoiceClipRecord, 0, len(vRows))
+	for _, vr := range vRows {
+		if len(vr) >= 13 {
+			clips = append(clips, scanVoiceClip(vr))
+		}
+	}
+	return m, clips, nil
+}
+
 // --- In-Memory Store (local dev & unit tests when D1 env vars are unset) ---
 
 type MemoryStore struct {
@@ -769,6 +980,8 @@ type MemoryStore struct {
 	claims        map[string]bool
 	lastClaim     map[string]time.Time
 	lastSoloClaim map[string]time.Time
+	matches       []MatchRecord
+	voiceClips    map[string][]VoiceClipRecord
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -779,6 +992,7 @@ func NewMemoryStore() *MemoryStore {
 		claims:        make(map[string]bool),
 		lastClaim:     make(map[string]time.Time),
 		lastSoloClaim: make(map[string]time.Time),
+		voiceClips:    make(map[string][]VoiceClipRecord),
 	}
 }
 
@@ -1096,6 +1310,29 @@ func (m *MemoryStore) ClaimSoloCoins(_ context.Context, userID, claimID string, 
 func (m *MemoryStore) RecordMatch(_ context.Context, summary MatchSummary) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	matchID := strings.TrimSpace(summary.ID)
+	if matchID == "" {
+		matchID = uuid.NewString()
+	}
+	rec := MatchRecord{
+		ID:             matchID,
+		RoomCode:       summary.RoomCode,
+		RoomName:       summary.RoomName,
+		Mode:           summary.Mode,
+		WinnerName:     summary.WinnerName,
+		DurationSec:    summary.DurationSec,
+		PlayerCount:    summary.PlayerCount,
+		StartedAt:      summary.StartedAt,
+		EndedAt:        now,
+		ReplayKey:      summary.ReplayKey,
+		ReplayBytes:    summary.ReplayBytes,
+		HasReplay:      summary.ReplayKey != "",
+		Players:        safeJSONRaw(summary.PlayersJSON),
+		Highlights:     safeJSONRaw(summary.HighlightsJSON),
+		VoiceClipCount: len(m.voiceClips[matchID]),
+	}
+	m.matches = append([]MatchRecord{rec}, m.matches...)
 	for _, p := range summary.Players {
 		if p.UserID == "" {
 			continue
@@ -1112,6 +1349,58 @@ func (m *MemoryStore) RecordMatch(_ context.Context, summary MatchSummary) error
 		}
 	}
 	return nil
+}
+
+func (m *MemoryStore) SaveVoiceClips(_ context.Context, matchID string, clips []VoiceClipRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, cl := range clips {
+		if cl.ID == "" {
+			cl.ID = uuid.NewString()
+		}
+		if cl.CreatedAt == "" {
+			cl.CreatedAt = now
+		}
+		cl.MatchID = matchID
+		m.voiceClips[matchID] = append(m.voiceClips[matchID], cl)
+	}
+	for i := range m.matches {
+		if m.matches[i].ID == matchID {
+			m.matches[i].VoiceClipCount = len(m.voiceClips[matchID])
+			break
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListMatches(_ context.Context, limit int) ([]MatchRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	n := len(m.matches)
+	if n > limit {
+		n = limit
+	}
+	out := make([]MatchRecord, n)
+	copy(out, m.matches[:n])
+	return out, nil
+}
+
+func (m *MemoryStore) GetMatch(_ context.Context, matchID string) (MatchRecord, []VoiceClipRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, rec := range m.matches {
+		if rec.ID == matchID {
+			cl := m.voiceClips[matchID]
+			cp := make([]VoiceClipRecord, len(cl))
+			copy(cp, cl)
+			return rec, cp, nil
+		}
+	}
+	return MatchRecord{}, nil, ErrNotFound
 }
 
 func (m *MemoryStore) AddOnlineLeaveStats(_ context.Context, userID string, kills, deaths int) error {

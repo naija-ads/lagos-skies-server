@@ -12,10 +12,12 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/naija-ads/lagos-skies-server/internal/auth"
+	"github.com/naija-ads/lagos-skies-server/internal/d1"
 	"github.com/naija-ads/lagos-skies-server/internal/matchmaker"
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
 	"github.com/naija-ads/lagos-skies-server/internal/protocol"
 	"github.com/naija-ads/lagos-skies-server/internal/room"
+	"github.com/naija-ads/lagos-skies-server/internal/storage"
 )
 
 const (
@@ -45,6 +47,9 @@ type lobbySub struct {
 type Server struct {
 	MM             *matchmaker.Manager
 	Auth           *auth.Handler
+	Store          d1.Store
+	Blobs          storage.BlobStore
+	AdminToken     string
 	Tracker        *metrics.Tracker
 	AllowedOrigins []string
 
@@ -58,6 +63,9 @@ type Server struct {
 	lobbyStop    sync.Once
 
 	voice *voiceHub
+
+	muFinished     sync.Mutex
+	recentFinished map[string]finishedMatchAuth
 }
 
 func NewServer(mm *matchmaker.Manager, authHandler *auth.Handler, tracker *metrics.Tracker, allowedOrigins []string) *Server {
@@ -71,12 +79,22 @@ func NewServer(mm *matchmaker.Manager, authHandler *auth.Handler, tracker *metri
 		lobbyTrigger:   make(chan struct{}, 1),
 		lobbyStopCh:    make(chan struct{}),
 		voice:          newVoiceHub(),
+		recentFinished: make(map[string]finishedMatchAuth),
 	}
 	if mm != nil {
 		mm.SetOnRoomsChanged(s.NotifyLobbyRoomsChanged)
 	}
 	go s.runLobbyBroadcaster()
 	return s
+}
+
+func (s *Server) ConfigureReplays(store d1.Store, blobs storage.BlobStore, adminToken string) {
+	s.Store = store
+	s.Blobs = blobs
+	s.AdminToken = strings.TrimSpace(adminToken)
+	if s.MM != nil {
+		s.MM.SetReplayConfig(blobs, s.HandleMatchLifecycle)
+	}
 }
 
 func (s *Server) Close() {

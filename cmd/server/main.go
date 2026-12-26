@@ -18,6 +18,7 @@ import (
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
 	"github.com/naija-ads/lagos-skies-server/internal/netws"
 	"github.com/naija-ads/lagos-skies-server/internal/sim"
+	"github.com/naija-ads/lagos-skies-server/internal/storage"
 )
 
 func envInt(key string, fallback int) int {
@@ -105,6 +106,32 @@ func main() {
 	}
 	authHandler := &auth.Handler{Store: store, Verifier: verifier}
 
+	var blobs storage.BlobStore
+	r2Endpoint := strings.TrimSpace(os.Getenv("R2_ENDPOINT"))
+	if r2Endpoint == "" && strings.TrimSpace(os.Getenv("D1_ACCOUNT_ID")) != "" {
+		r2Endpoint = "https://" + strings.TrimSpace(os.Getenv("D1_ACCOUNT_ID")) + ".r2.cloudflarestorage.com"
+	}
+	r2Bucket := strings.TrimSpace(os.Getenv("R2_BUCKET"))
+	if r2Bucket == "" {
+		r2Bucket = "lagos-skies-replays"
+	}
+	if r2Endpoint != "" && os.Getenv("R2_ACCESS_KEY_ID") != "" && os.Getenv("R2_SECRET_ACCESS_KEY") != "" {
+		r2Store, rErr := storage.NewR2Store(r2Endpoint, r2Bucket, os.Getenv("R2_ACCESS_KEY_ID"), os.Getenv("R2_SECRET_ACCESS_KEY"))
+		if rErr != nil {
+			log.Fatalf("init R2 store: %v", rErr)
+		}
+		blobs = r2Store
+		log.Printf("[server] Cloudflare R2 replay store enabled (bucket=%s)", r2Bucket)
+	} else {
+		localStore, lErr := storage.NewLocalStore(os.Getenv("REPLAY_LOCAL_DIR"))
+		if lErr != nil {
+			log.Printf("[server] WARNING: local replay store init failed: %v", lErr)
+		} else {
+			blobs = localStore
+			log.Printf("[server] WARNING: R2 env vars unset; using local replay store fallback")
+		}
+	}
+
 	arena := sim.NewLagosArena()
 	tracker := metrics.NewTracker(budgetKBps)
 	defer tracker.Stop()
@@ -112,13 +139,20 @@ func main() {
 	defer mm.StopAll()
 	wsSrv := netws.NewServer(mm, authHandler, tracker, allowedOrigins)
 	defer wsSrv.Close()
+	wsSrv.ConfigureReplays(store, blobs, adminToken)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "lagos-skies-server", "store": storeKind})
+		blobKind := "none"
+		if blobs != nil {
+			blobKind = blobs.Kind()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "lagos-skies-server", "store": storeKind, "replays": blobKind})
 	})
 	mux.HandleFunc("/api/v1/rooms", wsSrv.HandleRooms)
+	mux.HandleFunc("/api/v1/replays", wsSrv.HandleReplays)
+	mux.HandleFunc("/api/v1/replays/", wsSrv.HandleReplays)
 	mux.HandleFunc("/ws/lobby", wsSrv.ServeLobbyWS)
 	mux.HandleFunc("/ws/voice", wsSrv.ServeVoiceWS)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {

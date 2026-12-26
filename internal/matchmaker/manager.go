@@ -9,8 +9,10 @@ import (
 	"github.com/naija-ads/lagos-skies-server/internal/d1"
 	"github.com/naija-ads/lagos-skies-server/internal/metrics"
 	"github.com/naija-ads/lagos-skies-server/internal/protocol"
+	"github.com/naija-ads/lagos-skies-server/internal/replay"
 	"github.com/naija-ads/lagos-skies-server/internal/room"
 	"github.com/naija-ads/lagos-skies-server/internal/sim"
+	"github.com/naija-ads/lagos-skies-server/internal/storage"
 )
 
 const codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -20,12 +22,14 @@ type Manager struct {
 	rooms      map[string]*room.Room
 	arena      *sim.Arena
 	store      d1.Store
+	blobs      storage.BlobStore
 	tracker    *metrics.Tracker
 	maxRooms   int
 	maxPlayers int
 
-	muCb           sync.RWMutex
-	onRoomsChanged func()
+	muCb             sync.RWMutex
+	onRoomsChanged   func()
+	onMatchLifecycle func(room.MatchLifecycleEvent)
 }
 
 func NewManager(arena *sim.Arena, store d1.Store, tracker *metrics.Tracker, maxRooms, maxPlayers int) *Manager {
@@ -49,6 +53,33 @@ func (m *Manager) SetOnRoomsChanged(fn func()) {
 	m.muCb.Lock()
 	m.onRoomsChanged = fn
 	m.muCb.Unlock()
+}
+
+func (m *Manager) SetReplayConfig(blobs storage.BlobStore, onLifecycle func(room.MatchLifecycleEvent)) {
+	m.muCb.Lock()
+	m.blobs = blobs
+	m.onMatchLifecycle = onLifecycle
+	m.muCb.Unlock()
+}
+
+func (m *Manager) attachReplayHooks(r *room.Room) {
+	m.muCb.RLock()
+	blobs := m.blobs
+	cb := m.onMatchLifecycle
+	m.muCb.RUnlock()
+	if blobs != nil || cb != nil {
+		r.SetReplayHooks(blobs, cb)
+	}
+}
+
+func (m *Manager) RecordVoiceState(roomCode string, ev replay.VoiceEvent) {
+	code := strings.ToUpper(strings.TrimSpace(roomCode))
+	m.mu.RLock()
+	r := m.rooms[code]
+	m.mu.RUnlock()
+	if r != nil {
+		r.RecordVoiceState(ev)
+	}
 }
 
 func (m *Manager) notifyRoomsChanged() {
@@ -141,6 +172,7 @@ func (m *Manager) CreateRoomOnly(cfg room.Config) (room.Info, uint8) {
 	}
 	cfg.Code = m.generateCodeLocked()
 	r := room.New(cfg, m.arena, m.store, m.tracker, m.DeleteRoom, m.notifyRoomsChanged)
+	m.attachReplayHooks(r)
 	m.rooms[cfg.Code] = r
 	m.mu.Unlock()
 	m.updateCounts()
@@ -294,6 +326,7 @@ func (m *Manager) createAndJoin(cfg room.Config, c *room.Client, name, userID st
 	}
 	cfg.Code = m.generateCodeLocked()
 	r := room.New(cfg, m.arena, m.store, m.tracker, m.DeleteRoom, m.notifyRoomsChanged)
+	m.attachReplayHooks(r)
 	m.rooms[cfg.Code] = r
 	m.mu.Unlock()
 
