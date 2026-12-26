@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	MaxConnsPerIP = 12
+	MaxConnsPerIP = 24
 	MaxPktsPerSec = 75
 	ReadTimeout   = 75 * time.Second
 	WriteTimeout  = 5 * time.Second

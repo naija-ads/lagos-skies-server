@@ -20,11 +20,17 @@ import (
 //   - Low-overhead 2Hz timer handles countdown, 1Hz clock sync, crate respawns, and empty reap.
 
 const (
-	CountdownSec   = float32(3.0)
-	HousekeepMS    = 500
-	EmptyReapTTL   = 5 * time.Second
-	UnjoinedTTL    = 3 * time.Minute
+	CountdownSec     = float32(3.0)
+	HousekeepMS      = 500
+	EmptyReapTTL     = 5 * time.Second
+	UnjoinedTTL      = 3 * time.Minute
+	PostMatchIdleTTL = 3 * time.Minute
 )
+
+type postMatchSeat struct {
+	Name   string
+	UserID string
+}
 
 type Config struct {
 	Code       string
@@ -89,19 +95,21 @@ type Room struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	players       [8]sim.Player
-	clients       [8]*Client
-	spectators    map[*Client]struct{}
-	crates        [sim.MaxCrates]sim.Crate
-	housekeepSeq  uint32
-	phase         uint8
-	timeLeft      float32
-	countdown     float32
-	teamAScore    uint8
-	teamBScore    uint8
-	emptySince    time.Time
-	everHadClient bool
-	matchStarted  bool
+	players        [8]sim.Player
+	clients        [8]*Client
+	spectators     map[*Client]struct{}
+	postMatch      map[*Client]postMatchSeat
+	crates         [sim.MaxCrates]sim.Crate
+	housekeepSeq   uint32
+	phase          uint8
+	timeLeft       float32
+	countdown      float32
+	teamAScore     uint8
+	teamBScore     uint8
+	emptySince     time.Time
+	postMatchSince time.Time
+	everHadClient  bool
+	matchStarted   bool
 
 	relayBuf []byte
 
@@ -137,6 +145,7 @@ func New(cfg Config, arena *sim.Arena, store d1.Store, tracker *metrics.Tracker,
 		cmds:          make(chan roomCmd, 256),
 		stopCh:        make(chan struct{}),
 		spectators:    make(map[*Client]struct{}),
+		postMatch:     make(map[*Client]postMatchSeat),
 		phase:         protocol.PhaseWaiting,
 		timeLeft:      float32(cfg.TimeMin) * 60.0,
 		emptySince:    time.Now(),
@@ -288,67 +297,86 @@ func (r *Room) publishInfo() {
 	}
 }
 
+func (r *Room) resetForNextMatch() {
+	r.phase = protocol.PhaseWaiting
+	r.matchStarted = false
+	r.timeLeft = float32(r.Cfg.TimeMin) * 60.0
+	r.countdown = 0
+	r.teamAScore = 0
+	r.teamBScore = 0
+	for i := range r.crates {
+		r.crates[i] = sim.Crate{HP: sim.CrateMaxHP}
+	}
+}
+
+func (r *Room) admitActivePlayer(c *Client, name, userID string) uint8 {
+	if r.phase == protocol.PhaseMatchOver {
+		r.resetForNextMatch()
+	}
+	slot := -1
+	for i := 0; i < int(r.Cfg.MaxPlayers); i++ {
+		if !r.players[i].Active {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 {
+		return protocol.ErrCodeRoomFull
+	}
+	r.emptySince = time.Time{}
+	r.postMatchSince = time.Time{}
+	r.everHadClient = true
+	team := protocol.TeamA
+	if r.Cfg.Mode == protocol.ModeTDM {
+		ta, tb := r.teamCounts()
+		if tb < ta {
+			team = protocol.TeamB
+		}
+	}
+	sp := r.Arena.Spawns[slot%len(r.Arena.Spawns)]
+	maxFuel := float32(100.0)
+	if c.overcharge {
+		maxFuel = 160.0
+	}
+	defWpn := c.defaultWpn
+	if defWpn > 5 || (c.weaponMask&(1<<defWpn)) == 0 {
+		defWpn = 0
+	}
+	spec := sim.Weapons[defWpn]
+	r.players[slot] = sim.Player{
+		Active:     true,
+		Slot:       uint8(slot),
+		Team:       team,
+		Name:       name,
+		UserID:     userID,
+		X:          sp.X,
+		Y:          sp.Y,
+		HP:         sim.PlayerMaxHP,
+		MaxHP:      sim.PlayerMaxHP,
+		Fuel:       maxFuel,
+		MaxFuel:    maxFuel,
+		WeaponIdx:  defWpn,
+		WeaponMask: c.weaponMask | 0x01,
+		Ammo:       spec.MagSize,
+		MaxAmmo:    spec.MagSize,
+	}
+	c.Slot = uint8(slot)
+	c.IsSpectator = false
+	r.clients[slot] = c
+
+	r.sendRoomJoined(c)
+	r.relayBuf = protocol.AppendPlayerJoin(r.relayBuf, uint8(slot), team, defWpn, sp.X, sp.Y, name)
+	r.broadcastExcept(uint8(slot), r.relayBuf)
+
+	r.evaluatePhaseTransition()
+	r.publishInfo()
+	return 0
+}
+
 func (r *Room) handleCmd(cmd roomCmd) {
 	switch cmd.kind {
 	case cmdJoin:
-		slot := -1
-		for i := 0; i < int(r.Cfg.MaxPlayers); i++ {
-			if !r.players[i].Active {
-				slot = i
-				break
-			}
-		}
-		if slot < 0 {
-			cmd.replyErrCh <- protocol.ErrCodeRoomFull
-			return
-		}
-		r.emptySince = time.Time{}
-		r.everHadClient = true
-		team := protocol.TeamA
-		if r.Cfg.Mode == protocol.ModeTDM {
-			ta, tb := r.teamCounts()
-			if tb < ta {
-				team = protocol.TeamB
-			}
-		}
-		sp := r.Arena.Spawns[slot%len(r.Arena.Spawns)]
-		maxFuel := float32(100.0)
-		if cmd.client.overcharge {
-			maxFuel = 160.0
-		}
-		defWpn := cmd.client.defaultWpn
-		if defWpn > 5 || (cmd.client.weaponMask&(1<<defWpn)) == 0 {
-			defWpn = 0
-		}
-		spec := sim.Weapons[defWpn]
-		r.players[slot] = sim.Player{
-			Active:     true,
-			Slot:       uint8(slot),
-			Team:       team,
-			Name:       cmd.name,
-			UserID:     cmd.userID,
-			X:          sp.X,
-			Y:          sp.Y,
-			HP:         sim.PlayerMaxHP,
-			MaxHP:      sim.PlayerMaxHP,
-			Fuel:       maxFuel,
-			MaxFuel:    maxFuel,
-			WeaponIdx:  defWpn,
-			WeaponMask: cmd.client.weaponMask | 0x01,
-			Ammo:       spec.MagSize,
-			MaxAmmo:    spec.MagSize,
-		}
-		cmd.client.Slot = uint8(slot)
-		cmd.client.IsSpectator = false
-		r.clients[slot] = cmd.client
-
-		r.sendRoomJoined(cmd.client)
-		r.relayBuf = protocol.AppendPlayerJoin(r.relayBuf, uint8(slot), team, defWpn, sp.X, sp.Y, cmd.name)
-		r.broadcastExcept(uint8(slot), r.relayBuf)
-
-		r.evaluatePhaseTransition()
-		r.publishInfo()
-		cmd.replyErrCh <- 0
+		cmd.replyErrCh <- r.admitActivePlayer(cmd.client, cmd.name, cmd.userID)
 
 	case cmdSpectate:
 		if len(r.spectators) >= protocol.MaxSpectatorsPerRoom {
@@ -376,13 +404,25 @@ func (r *Room) removeClient(c *Client) {
 	if c == nil {
 		return
 	}
+	if _, ok := r.postMatch[c]; ok {
+		delete(r.postMatch, c)
+		if r.activeCount() == 0 && len(r.spectators) == 0 && len(r.postMatch) == 0 {
+			r.emptySince = time.Now()
+		}
+		r.publishInfo()
+		return
+	}
 	if c.IsSpectator {
 		if _, ok := r.spectators[c]; !ok {
 			return
 		}
 		delete(r.spectators, c)
 		if r.activeCount() == 0 && len(r.spectators) == 0 {
-			r.emptySince = time.Now()
+			if len(r.postMatch) == 0 {
+				r.emptySince = time.Now()
+			} else if r.postMatchSince.IsZero() {
+				r.postMatchSince = time.Now()
+			}
 		}
 		r.publishInfo()
 		return
@@ -398,7 +438,11 @@ func (r *Room) removeClient(c *Client) {
 
 	if r.activeCount() == 0 {
 		if len(r.spectators) == 0 {
-			r.emptySince = time.Now()
+			if len(r.postMatch) == 0 {
+				r.emptySince = time.Now()
+			} else if r.postMatchSince.IsZero() {
+				r.postMatchSince = time.Now()
+			}
 		}
 		r.phase = protocol.PhaseWaiting
 		r.matchStarted = false
@@ -473,12 +517,49 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 	if c == nil || len(b) == 0 {
 		return
 	}
-	// Spectators are read-only observers: answer pings, ignore all gameplay/combat frames.
+	// Players on the post-match screen only rejoin the arena when they explicitly
+	// send OpCPlayAgain, so idle/leaving players never appear as ghosts in the next match.
+	if pm, ok := r.postMatch[c]; ok {
+		switch b[0] {
+		case protocol.OpCPing:
+			if len(b) == 5 {
+				cmsec := binary.LittleEndian.Uint32(b[1:5])
+				r.relayBuf = protocol.AppendPong(r.relayBuf, cmsec, 0)
+				r.sendTo(c, r.relayBuf)
+			}
+		case protocol.OpCPlayAgain:
+			if len(b) == 4 {
+				c.overcharge = b[1] != 0
+				c.weaponMask = b[2] | 0x01
+				c.defaultWpn = b[3]
+				delete(r.postMatch, c)
+				if errCode := r.admitActivePlayer(c, pm.Name, pm.UserID); errCode != 0 {
+					r.postMatch[c] = pm
+					r.relayBuf = protocol.AppendError(r.relayBuf, errCode, "Room is full — you can still spectate")
+					r.sendTo(c, r.relayBuf)
+				}
+			}
+		}
+		return
+	}
+	// Spectators are read-only observers: answer pings & OpCPlayAgain (refresh roster),
+	// ignore all gameplay/combat frames.
 	if c.IsSpectator {
-		if b[0] == protocol.OpCPing && len(b) == 5 {
-			cmsec := binary.LittleEndian.Uint32(b[1:5])
-			r.relayBuf = protocol.AppendPong(r.relayBuf, cmsec, 0)
-			r.sendTo(c, r.relayBuf)
+		switch b[0] {
+		case protocol.OpCPing:
+			if len(b) == 5 {
+				cmsec := binary.LittleEndian.Uint32(b[1:5])
+				r.relayBuf = protocol.AppendPong(r.relayBuf, cmsec, 0)
+				r.sendTo(c, r.relayBuf)
+			}
+		case protocol.OpCPlayAgain:
+			if len(b) == 4 {
+				if r.phase == protocol.PhaseMatchOver {
+					r.resetForNextMatch()
+					r.publishInfo()
+				}
+				r.sendRoomJoined(c)
+			}
 		}
 		return
 	}
@@ -628,20 +709,9 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 		}
 
 	case protocol.OpCPlayAgain:
-		if len(b) == 4 && r.phase == protocol.PhaseMatchOver {
-			c.overcharge = b[1] != 0
-			c.weaponMask = b[2] | 0x01
-			c.defaultWpn = b[3]
-			p.WeaponMask = c.weaponMask
-			if c.overcharge {
-				p.MaxFuel = 160
-			} else {
-				p.MaxFuel = 100
-			}
-			p.SwitchWeapon(c.defaultWpn)
-			r.phase = protocol.PhaseWaiting
-			r.evaluatePhaseTransition()
-			r.publishInfo()
+		// Already admitted into the active match (e.g. duplicate click); re-sync snapshot cleanly.
+		if len(b) == 4 {
+			r.sendRoomJoined(c)
 		}
 	}
 }
@@ -649,12 +719,19 @@ func (r *Room) handlePacket(c *Client, b []byte) {
 func (r *Room) housekeep(dt float32) {
 	r.housekeepSeq++
 	if r.activeCount() == 0 {
-		if len(r.spectators) == 0 && !r.emptySince.IsZero() {
-			ttl := EmptyReapTTL
-			if !r.everHadClient {
-				ttl = UnjoinedTTL
-			}
-			if time.Since(r.emptySince) > ttl {
+		if len(r.spectators) == 0 {
+			if len(r.postMatch) == 0 && !r.emptySince.IsZero() {
+				ttl := EmptyReapTTL
+				if !r.everHadClient {
+					ttl = UnjoinedTTL
+				}
+				if time.Since(r.emptySince) > ttl {
+					if r.OnEmpty != nil {
+						r.OnEmpty(r.Cfg.Code)
+					}
+					r.Stop()
+				}
+			} else if len(r.postMatch) > 0 && !r.postMatchSince.IsZero() && time.Since(r.postMatchSince) > PostMatchIdleTTL {
 				if r.OnEmpty != nil {
 					r.OnEmpty(r.Cfg.Code)
 				}
@@ -770,6 +847,35 @@ func (r *Room) finishMatch() {
 	summary.PlayerCount = int(cnt)
 	r.relayBuf[countIdx] = cnt
 	r.broadcastAll(r.relayBuf)
+
+	// Move finished players to postMatch staging so ONLY players who click Play Again
+	// enter the next arena (idle Match Over players never spawn as ghosts or start countdowns).
+	for i := range r.players {
+		if r.players[i].Active {
+			c := r.clients[i]
+			if c != nil {
+				r.postMatch[c] = postMatchSeat{
+					Name:   r.players[i].Name,
+					UserID: r.players[i].UserID,
+				}
+			}
+			r.clients[i] = nil
+			r.players[i] = sim.Player{}
+		}
+	}
+	r.matchStarted = false
+	r.teamAScore = 0
+	r.teamBScore = 0
+	r.timeLeft = float32(r.Cfg.TimeMin) * 60.0
+	r.countdown = 0
+	for i := range r.crates {
+		r.crates[i] = sim.Crate{HP: sim.CrateMaxHP}
+	}
+	if len(r.postMatch) > 0 {
+		r.postMatchSince = time.Now()
+	} else if len(r.spectators) == 0 {
+		r.emptySince = time.Now()
+	}
 	r.publishInfo()
 
 	if r.Store != nil && r.matchStarted {

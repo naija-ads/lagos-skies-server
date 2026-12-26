@@ -183,3 +183,208 @@ func TestSpectatorObservesFullRoomWithoutAffectingMatch(t *testing.T) {
 		}
 	}
 }
+
+func parseRoomJoinedPlayers(t *testing.T, b []byte) (phase uint8, names []string) {
+	t.Helper()
+	if len(b) < 16 || b[0] != protocol.OpSRoomJoined {
+		t.Fatalf("expected OpSRoomJoined, got %v", b)
+	}
+	phase = b[4]
+	pos := 13
+	codeLen := int(b[pos])
+	pos += 1 + codeLen
+	rnameLen := int(b[pos])
+	pos += 1 + rnameLen
+	cnt := int(b[pos])
+	pos++
+	names = make([]string, 0, cnt)
+	for i := 0; i < cnt; i++ {
+		pos += 10 // slot, team, wpn, kills, deaths, dead, x(u16), y(u16)
+		nlen := int(b[pos])
+		pos++
+		names = append(names, string(b[pos:pos+nlen]))
+		pos += nlen
+	}
+	return phase, names
+}
+
+func TestPlayAgainShowsOnlyOptedInPlayers(t *testing.T) {
+	arena := sim.NewLagosArena()
+	tracker := metrics.NewTracker(1800)
+	defer tracker.Stop()
+	store := d1.NewMemoryStore()
+
+	r := New(Config{
+		Code:       "RMT01",
+		Name:       "Rematch Isolation",
+		Mode:       protocol.ModeFFA,
+		TimeMin:    3,
+		KillLimit:  1,
+		MaxPlayers: 4,
+	}, arena, store, tracker, nil)
+	defer r.Stop()
+
+	type inbox struct {
+		ch chan []byte
+	}
+	makeBox := func() (*Client, *inbox) {
+		ib := &inbox{ch: make(chan []byte, 64)}
+		c := &Client{
+			weaponMask: 0x01,
+			defaultWpn: 0,
+			SendFn: func(data []byte) bool {
+				cp := make([]byte, len(data))
+				copy(cp, data)
+				ib.ch <- cp
+				return true
+			},
+		}
+		return c, ib
+	}
+	waitOp := func(ib *inbox, wantOp uint8) []byte {
+		t.Helper()
+		for i := 0; i < 64; i++ {
+			pkt := <-ib.ch
+			if len(pkt) > 0 && pkt[0] == wantOp {
+				return pkt
+			}
+		}
+		t.Fatalf("did not receive opcode 0x%02x", wantOp)
+		return nil
+	}
+	drain := func(ib *inbox) {
+		for {
+			select {
+			case <-ib.ch:
+			default:
+				return
+			}
+		}
+	}
+
+	cA, boxA := makeBox()
+	cB, boxB := makeBox()
+	cC, boxC := makeBox()
+	cSpec, boxSpec := makeBox()
+
+	if err := r.TryJoin(cA, "Alpha", "uA"); err != 0 {
+		t.Fatalf("join A: %d", err)
+	}
+	if err := r.TryJoin(cB, "Bravo", "uB"); err != 0 {
+		t.Fatalf("join B: %d", err)
+	}
+	if err := r.TryJoin(cC, "Charlie", "uC"); err != 0 {
+		t.Fatalf("join C: %d", err)
+	}
+	if err := r.TrySpectate(cSpec, "Watcher", "uS"); err != 0 {
+		t.Fatalf("spectate: %d", err)
+	}
+
+	// Wait for countdown -> startMatch (3s countdown would be slow; fast-forward via actor safely)
+	// Instead, finish match directly inside actor by sending a lethal hit once playing:
+	// Wait for initial OpSRoomJoined on all clients first
+	waitOp(boxA, protocol.OpSRoomJoined)
+	waitOp(boxB, protocol.OpSRoomJoined)
+	waitOp(boxC, protocol.OpSRoomJoined)
+	waitOp(boxSpec, protocol.OpSRoomJoined)
+
+	// Force transition to playing by waiting for natural 3s countdown? Too slow for unit test;
+	// stop ticker isn't needed: test helper stops room? No — send a sync check by stopping and calling
+	// methods directly OR just wait 3.2s once — 3.2s is fast and exercises the real actor end-to-end with -race!
+	waitOp(boxA, protocol.OpSPhaseChange) // countdown
+	for {
+		pkt := waitOp(boxA, protocol.OpSPhaseChange)
+		if len(pkt) >= 2 && pkt[1] == protocol.PhasePlaying {
+			break
+		}
+	}
+
+	// Alpha eliminates Bravo -> KillLimit=1 triggers finishMatch()
+	drain(boxA)
+	drain(boxB)
+	drain(boxC)
+	drain(boxSpec)
+	r.ForwardPacket(cA, []byte{protocol.OpCHit, cB.Slot, 120, 0, 0, 0})
+
+	waitOp(boxA, protocol.OpSMatchOver)
+	waitOp(boxB, protocol.OpSMatchOver)
+	waitOp(boxC, protocol.OpSMatchOver)
+	waitOp(boxSpec, protocol.OpSMatchOver)
+
+	// Drain any remaining match-end packets
+	drain(boxA)
+	drain(boxB)
+	drain(boxC)
+	drain(boxSpec)
+
+	if inf := r.GetInfo(); inf.Players != 0 || inf.Phase != "match_over" {
+		t.Fatalf("expected 0 active players in match_over after finishMatch, got %+v", inf)
+	}
+
+	// Stray state packet from Charlie (still on Match Over) must NOT leak to anyone
+	var stray [13]byte
+	stray[0] = protocol.OpCState
+	r.ForwardPacket(cC, stray[:])
+
+	// 1. ONLY Alpha clicks Play Again -> must see ONLY Alpha in PhaseWaiting
+	r.ForwardPacket(cA, []byte{protocol.OpCPlayAgain, 0, 0x01, 0})
+	joinedA := waitOp(boxA, protocol.OpSRoomJoined)
+	phaseA, namesA := parseRoomJoinedPlayers(t, joinedA)
+	if phaseA != protocol.PhaseWaiting {
+		t.Fatalf("expected PhaseWaiting with only 1 rematched player, got %d", phaseA)
+	}
+	if len(namesA) != 1 || namesA[0] != "Alpha" {
+		t.Fatalf("expected ONLY [Alpha] after Alpha clicks Play Again, got %v", namesA)
+	}
+	if inf := r.GetInfo(); inf.Players != 1 || inf.Phase != "waiting" {
+		t.Fatalf("expected players=1 waiting, got %+v", inf)
+	}
+
+	// Spectator clicks Keep Spectating -> must see ONLY Alpha
+	drain(boxSpec)
+	r.ForwardPacket(cSpec, []byte{protocol.OpCPlayAgain, 0, 0x01, 0})
+	joinedSpec := waitOp(boxSpec, protocol.OpSRoomJoined)
+	_, namesSpec := parseRoomJoinedPlayers(t, joinedSpec)
+	if len(namesSpec) != 1 || namesSpec[0] != "Alpha" {
+		t.Fatalf("spectator should ONLY see [Alpha], got %v", namesSpec)
+	}
+
+	// Idle Bravo & Charlie must have received ZERO packets while sitting on Match Over
+	select {
+	case pkt := <-boxB.ch:
+		t.Fatalf("idle post-match Bravo should not receive arena packet 0x%02x", pkt[0])
+	default:
+	}
+	select {
+	case pkt := <-boxC.ch:
+		t.Fatalf("idle post-match Charlie should not receive arena packet 0x%02x", pkt[0])
+	default:
+	}
+
+	// 2. Bravo clicks Play Again -> must see ONLY [Alpha, Bravo], NOT Charlie; countdown starts!
+	r.ForwardPacket(cB, []byte{protocol.OpCPlayAgain, 0, 0x01, 0})
+	joinedB := waitOp(boxB, protocol.OpSRoomJoined)
+	_, namesB := parseRoomJoinedPlayers(t, joinedB)
+	if len(namesB) != 2 || namesB[0] != "Alpha" || namesB[1] != "Bravo" {
+		t.Fatalf("expected ONLY [Alpha, Bravo] after Bravo clicks Play Again, got %v", namesB)
+	}
+	waitOp(boxA, protocol.OpSPlayerJoin)
+	phasePkt := waitOp(boxA, protocol.OpSPhaseChange)
+	if len(phasePkt) < 2 || phasePkt[1] != protocol.PhaseCountdown {
+		t.Fatalf("expected PhaseCountdown once 2 players opted in, got %v", phasePkt)
+	}
+
+	// 3. Charlie leaves from Match Over -> does NOT disturb Alpha/Bravo or emit spurious PlayerLeave
+	drain(boxA)
+	r.Leave(cC)
+	if inf := r.GetInfo(); inf.Players != 2 {
+		t.Fatalf("expected 2 opted-in players remaining, got %+v", inf)
+	}
+	select {
+	case pkt := <-boxA.ch:
+		if pkt[0] == protocol.OpSPlayerLeave {
+			t.Fatalf("leaving postMatch player Charlie should NOT emit OpSPlayerLeave to active match")
+		}
+	default:
+	}
+}
